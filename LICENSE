@@ -1,0 +1,25 @@
+﻿PolyForm Noncommercial License 1.0.0
+<https://polyformproject.org/licenses/noncommercial/1.0.0>
+
+Required Notice: Copyright (C) 2026 王大粘 <https://github.com/superalp1985/>
+
+This project is licensed under the PolyForm Noncommercial License 1.0.0.
+You may use, copy, modify, and redistribute Wangcai Translator only for
+noncommercial purposes permitted by that license.
+
+Commercial use requires separate written permission from the copyright holder.
+
+The official license text is available at:
+https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Important project-specific notes:
+
+1. Third-party models, runtimes, libraries, dictionaries, and tools are not
+   relicensed by this file. They remain under their own licenses and model
+   cards. See THIRD_PARTY_NOTICES.md and MODEL_LICENSES.md.
+2. Protected .pyd modules in the trial/install package are part of Wangcai
+   Translator and are covered by this noncommercial license unless a separate
+   written commercial license is granted.
+3. Redistribution must keep this file, THIRD_PARTY_NOTICES.md, MODEL_LICENSES.md,
+   and all upstream license notices.
+4. The software is provided as is, without warranty.

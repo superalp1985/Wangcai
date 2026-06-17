@@ -1,0 +1,57 @@
+# Python / local runtime
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.log
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+*.obj
+*.lib
+*.exp
+*.c
+
+# Local outputs and user sessions
+outputs/
+data/
+*.wav
+*.mp3
+*.mp4
+*.flac
+
+# Private / large dictionary assets
+master_dict.json
+eng_reverse_map.json
+runtime/phonetic_ime/schemas/*trained*.yaml
+runtime/phonetic_ime/runtime/rime_shared/*trained*.yaml
+runtime/phonetic_ime/runtime/rime_user/
+
+# Large local models. Download separately; see README and MODEL_LICENSES.
+models/
+
+# Downloaded archives / installers / test corpora
+runtime/phonetic_ime/downloads/
+runtime/phonetic_ime/data/real_audio_corpus/
+runtime/phonetic_ime/external/
+
+# Generated Rime build outputs
+runtime/phonetic_ime/runtime/rime_user/build*/
+
+# Local installer packages
+WangcaiTranslator_Install/
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
