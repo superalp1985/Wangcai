@@ -37,6 +37,15 @@ class EntryRecord:
     speaker_hint: str
 
 
+@dataclass
+class SessionTermRecord:
+    session_id: str
+    kind: str
+    source: str
+    target: str
+    note: str = ""
+
+
 class SessionStore:
     def __init__(self, db_path: str | Path = SESSION_DB_PATH):
         ensure_data_dirs()
@@ -74,6 +83,16 @@ class SessionStore:
 
             CREATE INDEX IF NOT EXISTS idx_entries_session_time
                 ON entries(session_id, timestamp);
+
+            CREATE TABLE IF NOT EXISTS session_terms (
+                session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                target TEXT,
+                note TEXT,
+                PRIMARY KEY(session_id, kind, source),
+                FOREIGN KEY(session_id) REFERENCES sessions(id)
+            );
             """
         )
         self.conn.commit()
@@ -221,6 +240,46 @@ class SessionStore:
         self.conn.execute(
             f"UPDATE entries SET {', '.join(updates)} WHERE id = ?",
             params,
+        )
+        self.conn.commit()
+
+    def list_terms(self, session_id: str, kind: str) -> list[SessionTermRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT session_id, kind, source, COALESCE(target, '') AS target, COALESCE(note, '') AS note
+            FROM session_terms
+            WHERE session_id = ? AND kind = ?
+            ORDER BY rowid ASC
+            """,
+            (session_id, kind),
+        ).fetchall()
+        return [SessionTermRecord(**dict(row)) for row in rows]
+
+    def replace_terms(self, session_id: str, kind: str, terms: list[SessionTermRecord]) -> None:
+        self.conn.execute(
+            "DELETE FROM session_terms WHERE session_id = ? AND kind = ?",
+            (session_id, kind),
+        )
+        for term in terms:
+            source = (term.source or "").strip()
+            if not source:
+                continue
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO session_terms(session_id, kind, source, target, note)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    kind,
+                    source,
+                    (term.target or "").strip(),
+                    (term.note or "").strip(),
+                ),
+            )
+        self.conn.execute(
+            "UPDATE sessions SET updated_at = ? WHERE id = ?",
+            (now_iso(), session_id),
         )
         self.conn.commit()
 

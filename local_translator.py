@@ -217,12 +217,11 @@ class LocalTranslator:
                 token = chunk["choices"][0].get("delta", {}).get("content")
                 if token:
                     pieces.append(token)
+                    yield token
         result = "".join(pieces).strip()
 
         if self._looks_bad(result):
             self._log_runtime(f"suspicious translation output: {result[:80]!r}")
-        for token in result:
-            yield token
 
     def translate(self, text: str, context_pairs, target_lang: str = "en", glossary_lines=None) -> str:
         return "".join(self.translate_stream(text, context_pairs, target_lang, glossary_lines))
@@ -295,11 +294,24 @@ class LocalTranslator:
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
+            pid = self.process.pid
             self.process.terminate()
             try:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.process.kill()
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    self.process.kill()
+                try:
+                    self.process.wait(timeout=3)
+                except Exception:
+                    pass
         self.process = None
         if self._server_log_handle:
             try:
@@ -311,7 +323,7 @@ class LocalTranslator:
 
 
 class TranslationPool:
-    """Two resident llama-server instances with 8-sentence block switching.
+    """Two resident llama-server instances with sentence-level scheduling.
 
     Context is owned by the caller and passed into every request, so switching
     instances does not split conversational memory.
@@ -352,8 +364,8 @@ class TranslationPool:
         ]
         self.loaded = False
         self.last_error = ""
-        self.active_index = 0
-        self.success_in_block = 0
+        self.next_index = 0
+        self.inflight = [0 for _ in self.instances]
         self.lock = threading.RLock()
         self.log_path = DATA_DIR / "translator_runtime.log"
 
@@ -400,35 +412,39 @@ class TranslationPool:
     def total_count(self) -> int:
         return len(self.instances)
 
-    def _select_primary_index(self) -> int:
+    def _reserve_primary_index(self) -> int:
         with self.lock:
             healthy = self._healthy_indices()
             if not healthy:
-                return self.active_index
-            if self.active_index not in healthy:
-                self.active_index = healthy[0]
-                self.success_in_block = 0
-            return self.active_index
+                idx = self.next_index % len(self.instances)
+                self.inflight[idx] += 1
+                return idx
+
+            idle = [idx for idx in healthy if self.inflight[idx] == 0]
+            candidates = idle or healthy
+            for offset in range(len(self.instances)):
+                idx = (self.next_index + offset) % len(self.instances)
+                if idx in candidates:
+                    self.next_index = (idx + 1) % len(self.instances)
+                    self.inflight[idx] += 1
+                    return idx
+
+            idx = min(healthy, key=lambda item: self.inflight[item])
+            self.next_index = (idx + 1) % len(self.instances)
+            self.inflight[idx] += 1
+            return idx
 
     def _select_fallback_indices(self, primary: int) -> list[int]:
         return [idx for idx in self._healthy_indices() if idx != primary]
 
-    def _mark_success(self, idx: int) -> None:
+    def _reserve_fallback_index(self, idx: int) -> None:
         with self.lock:
-            if idx == self.active_index:
-                self.success_in_block += 1
-                if self.success_in_block >= self.block_size and len(self.instances) > 1:
-                    healthy = self._healthy_indices()
-                    for candidate in healthy:
-                        if candidate != self.active_index:
-                            self.active_index = candidate
-                            self.success_in_block = 0
-                            self._log_runtime(f"translation pool switched to instance {candidate}")
-                            break
-            else:
-                self.active_index = idx
-                self.success_in_block = 1
-                self._log_runtime(f"translation pool fallback promoted instance {idx}")
+            self.inflight[idx] += 1
+
+    def _release_index(self, idx: int) -> None:
+        with self.lock:
+            if 0 <= idx < len(self.inflight):
+                self.inflight[idx] = max(0, self.inflight[idx] - 1)
 
     def _translate_stream_with_instance(self, idx: int, text: str, context_pairs, target_lang: str, glossary_lines):
         inst = self.instances[idx]
@@ -438,32 +454,37 @@ class TranslationPool:
     def translate_stream(self, text: str, context_pairs, target_lang: str = "en", glossary_lines=None):
         if not self.loaded:
             raise RuntimeError(self.last_error or "本地翻译模型未就绪")
-        primary = self._select_primary_index()
+        primary = self._reserve_primary_index()
         attempts = [primary] + self._select_fallback_indices(primary)
         last_exc = None
         for idx in attempts:
             pieces = []
+            reserved = idx == primary
+            if not reserved:
+                self._reserve_fallback_index(idx)
+                reserved = True
             try:
                 for token in self._translate_stream_with_instance(idx, text, context_pairs, target_lang, glossary_lines):
                     pieces.append(token)
+                    yield token
                 result = "".join(pieces)
                 if LocalTranslator._looks_bad(result):
-                    raise RuntimeError(f"翻译输出异常: {result[:80]}")
-                self._mark_success(idx)
-                for token in result:
-                    yield token
+                    self._log_runtime(f"instance {idx} suspicious output: {result[:80]!r}")
                 return
             except Exception as exc:
                 last_exc = exc
                 self._log_runtime(f"instance {idx} failed, trying fallback: {exc}")
                 continue
+            finally:
+                if reserved:
+                    self._release_index(idx)
         raise RuntimeError(str(last_exc) if last_exc else "翻译模型不可用")
 
     def translate(self, text: str, context_pairs, target_lang: str = "en", glossary_lines=None) -> str:
         return "".join(self.translate_stream(text, context_pairs, target_lang, glossary_lines))
 
     def is_translation_ready(self, text: str, target_lang: str = "en") -> bool:
-        idx = self._select_primary_index()
+        idx = self._reserve_primary_index()
         try:
             return self.instances[idx].is_translation_ready(text, target_lang=target_lang)
         except Exception:
@@ -473,6 +494,8 @@ class TranslationPool:
                 except Exception:
                     continue
             return True
+        finally:
+            self._release_index(idx)
 
     def stop(self) -> None:
         for inst in self.instances:

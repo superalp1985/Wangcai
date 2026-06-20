@@ -207,11 +207,24 @@ class QwenEnhancer:
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
+            pid = self.process.pid
             self.process.terminate()
             try:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.process.kill()
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    self.process.kill()
+                try:
+                    self.process.wait(timeout=3)
+                except Exception:
+                    pass
         self.process = None
         if self._server_log_handle:
             try:

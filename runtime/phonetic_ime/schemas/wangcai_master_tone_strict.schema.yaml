@@ -1,0 +1,39 @@
+schema:
+  schema_id: wangcai_master_tone_strict
+  name: "Wangcai Master Tone Strict"
+  version: "0.1"
+
+switches:
+  - name: ascii_mode
+    reset: 0
+    states: [CN, EN]
+
+engine:
+  processors:
+    - speller
+    - selector
+    - navigator
+    - express_editor
+  segmentors:
+    - matcher
+    - abc_segmentor
+    - fallback_segmentor
+  translators:
+    - table_translator
+  filters:
+    - uniquifier
+
+speller:
+  alphabet: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-.'"
+  delimiter: "'"
+  algebra:
+    - xform/^([A-Z]+)/\L$1/
+
+translator:
+  dictionary: wangcai_master_strict_trained
+  enable_sentence: true
+  enable_user_dict: false
+  enable_completion: true
+  enable_encoder: true
+  encode_commit_history: false
+  max_phrase_length: 128

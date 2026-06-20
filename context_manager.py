@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 class ContextManager:
-    def __init__(self, max_chars: int = 1800, max_pairs: int = 4):
+    def __init__(self, max_chars: int = 2600, max_pairs: int = 4):
         self.max_chars = max_chars
         self.max_pairs = max_pairs
 

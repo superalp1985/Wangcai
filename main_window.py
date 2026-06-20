@@ -7,8 +7,12 @@ import os
 import re
 import sys
 import time
+import statistics
 from datetime import datetime
 from pathlib import Path
+
+import numpy as np
+from pypinyin import Style, lazy_pinyin
 
 from qt_compat import (
     Qt,
@@ -36,6 +40,7 @@ from qt_compat import (
     QGroupBox,
     QFrame,
     QSlider,
+    QTabWidget,
     QApplication,
     QFileDialog,
     QInputDialog,
@@ -50,7 +55,7 @@ from glossary import GlossaryStore, GlossaryTerm
 from local_translator import LocalTranslator, TranslationPool
 from qwen_enhancer import QwenEnhancer
 from qwen_workers import QwenLoadWorker, QwenPatchWorker, QwenSummaryWorker
-from session_store import EntryRecord, SessionRecord, SessionStore
+from session_store import EntryRecord, SessionRecord, SessionStore, SessionTermRecord
 
 
 ensure_data_dirs()
@@ -65,6 +70,138 @@ def startup_log(message: str) -> None:
             fh.write(f"[{datetime.now().isoformat(timespec='seconds')}] {message}\n")
     except Exception:
         pass
+
+
+class SpectralVoiceFilterRecorder(VoiceRecorder):
+    """Drop obvious non-speech segments using spectral shape only."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.min_spectral_frames = 3
+        self.silence_duration = float(getattr(self, "silence_duration", 0.45))
+        self.pre_roll_ms = int(getattr(self, "pre_roll_ms", 300))
+        self.pre_roll_frames = max(1, int(self.pre_roll_ms / max(1, self.frame_ms)))
+        self.min_energy_ratio = 1.35
+        self.min_energy_peak = 0.012
+        self.max_audio_sec = 7.0
+        self.long_sentence_pause_ms = 180
+        self.max_wait_audio_sec = 12.0
+        self.short_pause_ms = 180
+        print(
+            f"[SpectralVoiceFilterRecorder] VAD pause={self.silence_duration:.2f}s, "
+            f"pre_roll={self.pre_roll_ms}ms, long_guard={self.max_audio_sec:.1f}s/{self.long_sentence_pause_ms}ms"
+        )
+
+    def _handle_audio_block(self, audio_block, current_time):
+        super()._handle_audio_block(audio_block, current_time)
+        if not getattr(self, "is_speaking", False) or not getattr(self, "audio_buf", None):
+            return
+        duration = len(self.audio_buf) * int(getattr(self, "chunk_size", 512)) / float(self.sample_rate)
+        silence_ms = int(getattr(self, "silence_frames", 0)) * int(getattr(self, "frame_ms", 32))
+        if duration >= self.max_audio_sec and silence_ms >= self.long_sentence_pause_ms:
+            print(
+                "[SpectralVoiceFilterRecorder] long sentence guard submit "
+                f"duration={duration:.2f}s silence={silence_ms}ms"
+            )
+            self._on_sentence_end(current_time)
+
+    def _spectral_voice_metrics(self, audio_block) -> dict[str, float]:
+        audio = np.asarray(audio_block, dtype=np.float32)
+        if audio.size < 64:
+            return {"voice_band": 0.0, "low_band": 1.0, "high_band": 1.0, "flatness": 1.0, "centroid": 0.0, "zcr": 1.0}
+        audio = audio - float(np.mean(audio))
+        windowed = audio * np.hanning(len(audio))
+        power = np.abs(np.fft.rfft(windowed)) ** 2
+        if power.size < 4:
+            return {"voice_band": 0.0, "low_band": 1.0, "high_band": 1.0, "flatness": 1.0, "centroid": 0.0, "zcr": 1.0}
+        freqs = np.fft.rfftfreq(len(audio), 1.0 / self.sample_rate)
+        total = float(np.sum(power) + 1e-12)
+        voice_band = float(np.sum(power[(freqs >= 85) & (freqs <= 3800)]) / total)
+        low_band = float(np.sum(power[freqs < 70]) / total)
+        high_band = float(np.sum(power[freqs > 4300]) / total)
+        centroid = float(np.sum(freqs * power) / total)
+        flatness = float(np.exp(np.mean(np.log(power + 1e-12))) / (np.mean(power) + 1e-12))
+        zcr = float(np.mean(np.abs(np.diff(np.signbit(audio)))))
+        return {
+            "voice_band": voice_band,
+            "low_band": low_band,
+            "high_band": high_band,
+            "flatness": flatness,
+            "centroid": centroid,
+            "zcr": zcr,
+        }
+
+    def _segment_spectral_metrics(self, audio_np) -> dict[str, float]:
+        audio = np.asarray(audio_np, dtype=np.float32)
+        frame = max(1, int(getattr(self, "chunk_size", 512)))
+        if audio.size < frame:
+            return self._spectral_voice_metrics(audio)
+        metrics = []
+        for start in range(0, len(audio) - frame + 1, frame):
+            block = audio[start:start + frame]
+            metrics.append(self._spectral_voice_metrics(block))
+        if not metrics:
+            return self._spectral_voice_metrics(audio)
+        return {
+            key: float(statistics.median(item[key] for item in metrics))
+            for key in metrics[0].keys()
+        }
+
+    def _looks_like_non_speech(self, audio_np) -> bool:
+        metrics = self._segment_spectral_metrics(audio_np)
+        voice_band = metrics["voice_band"]
+        low_band = metrics["low_band"]
+        high_band = metrics["high_band"]
+        flatness = metrics["flatness"]
+        centroid = metrics["centroid"]
+        zcr = metrics["zcr"]
+
+        bad_votes = 0
+        if voice_band < 0.34:
+            bad_votes += 1
+        if low_band > 0.62 or high_band > 0.48:
+            bad_votes += 1
+        if flatness > 0.62:
+            bad_votes += 1
+        if centroid < 95 or centroid > 5200:
+            bad_votes += 1
+        if zcr < 0.01 or zcr > 0.42:
+            bad_votes += 1
+        return bad_votes >= 3
+
+    def _energy_gate_passes(self, audio_np) -> bool:
+        audio = np.asarray(audio_np, dtype=np.float32)
+        if audio.size < 64:
+            return False
+        frame = max(1, int(getattr(self, "chunk_size", 512)))
+        values = []
+        for start in range(0, len(audio) - frame + 1, frame):
+            block = audio[start:start + frame]
+            values.append(float(np.sqrt(np.mean(block ** 2) + 1e-10)))
+        if not values:
+            values = [float(np.sqrt(np.mean(audio ** 2) + 1e-10))]
+        top_count = max(1, len(values) // 4)
+        speech_rms = float(statistics.median(sorted(values, reverse=True)[:top_count]))
+        floor = max(float(getattr(self, "noise_floor", 0.001)), 1e-5)
+        peak = float(np.max(np.abs(audio)))
+        return speech_rms >= floor * self.min_energy_ratio or peak >= self.min_energy_peak
+
+    def _on_sentence_end(self, end_time):
+        if self.audio_buf:
+            audio_np = np.concatenate(self.audio_buf).astype(np.float32)
+            duration = len(audio_np) / self.sample_rate
+            frame_count = max(1, int(len(audio_np) / max(1, getattr(self, "chunk_size", 512))))
+            energy_passes = self._energy_gate_passes(audio_np)
+            spectral_bad = self._looks_like_non_speech(audio_np)
+            if duration <= 1.2 and frame_count >= self.min_spectral_frames and (spectral_bad or not energy_passes):
+                print(f"[SpectralVoiceFilterRecorder] dropped short non-speech segment duration={duration:.2f}s")
+                self._reset_sentence()
+                return
+            if duration <= 2.0 and frame_count >= self.min_spectral_frames and spectral_bad and not energy_passes:
+                print(f"[SpectralVoiceFilterRecorder] dropped non-speech energy+spectral segment duration={duration:.2f}s")
+                self._reset_sentence()
+                return
+        return super()._on_sentence_end(end_time)
 
 
 class LoadingDialog(QDialog):
@@ -113,6 +250,46 @@ class LoadingDialog(QDialog):
         QApplication.processEvents()
 
 
+class WarmupDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("麦克风预热")
+        self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.setModal(True)
+        self.setFixedSize(420, 220)
+        self.setWindowFlags(Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(30, 26, 30, 26)
+        layout.setSpacing(12)
+
+        title = QLabel("麦克风预热中")
+        title.setAlignment(Qt.AlignCenter)
+        title.setFont(QFont("Microsoft YaHei UI", 20, QFont.Bold))
+
+        self.count_label = QLabel("3")
+        self.count_label.setAlignment(Qt.AlignCenter)
+        self.count_label.setFont(QFont("Microsoft YaHei UI", 42, QFont.Bold))
+
+        desc = QLabel("正在收音校准，预热结束后开始显示识别内容")
+        desc.setAlignment(Qt.AlignCenter)
+        desc.setWordWrap(True)
+        desc.setFont(QFont("Microsoft YaHei UI", 10))
+
+        layout.addWidget(title)
+        layout.addWidget(self.count_label)
+        layout.addWidget(desc)
+        self.setStyleSheet(
+            """
+            QDialog { background: #f7f7f5; border: 1px solid #2b2b2b; }
+            QLabel { color: #202020; }
+            """
+        )
+
+    def set_remaining(self, seconds: int) -> None:
+        self.count_label.setText(str(max(1, int(seconds))))
+
+
 class RuntimeLoader(QThread):
     progress = Signal(str)  # type: ignore[name-defined]
     loaded = Signal(object, object, object)  # translator, asr_engine, startup_messages
@@ -129,25 +306,85 @@ class RuntimeLoader(QThread):
                 startup_messages.append(translator.last_error or "本地翻译模型未就绪")
 
             self.progress.emit("正在加载 ASR 热备模型...")
-            try:
-                asr_engine = ASRFallbackEngine(
-                    model_dir=str(MODELS_DIR / "sherpa-onnx-paraformer-zh-2023-09-14"),
-                    en_model_dir=str(MODELS_DIR / "en"),
-                )
-                asr_engine.init_async()
-                deadline = time.time() + 90
-                while not getattr(asr_engine, "fully_initialized", asr_engine.initialized) and time.time() < deadline:
-                    time.sleep(0.1)
-                ready_count = getattr(asr_engine, "ready_count", 1 if asr_engine.initialized else 0)
-                total_count = getattr(asr_engine, "total_count", 1)
-                startup_messages.append(
-                    f"ASR 热备已加载 {ready_count}/{total_count}" if asr_engine.initialized else "ASR 加载超时"
-                )
-            except Exception as exc:
-                startup_messages.append(f"ASR 加载失败：{exc}")
+            asr_engine, asr_messages = load_asr_with_retries(
+                attempts=5,
+                attempt_timeout_sec=150,
+                progress=self.progress.emit,
+                process_events=False,
+            )
+            startup_messages.extend(asr_messages)
         except Exception as exc:
             startup_messages.append(f"运行时加载失败：{exc}")
         self.loaded.emit(translator, asr_engine, startup_messages)
+
+
+def create_asr_engine() -> ASRFallbackEngine:
+    return ASRFallbackEngine(
+        model_dir=str(MODELS_DIR / "sherpa-onnx-paraformer-zh-2023-09-14"),
+        en_model_dir=str(MODELS_DIR / "en"),
+    )
+
+
+def wait_for_asr_ready(
+    asr_engine: ASRFallbackEngine,
+    timeout_sec: float,
+    progress=None,
+    process_events: bool = False,
+) -> bool:
+    deadline = time.time() + timeout_sec
+    last_ready = -1
+    total_count = getattr(asr_engine, "total_count", 1)
+    while time.time() < deadline:
+        ready_count = getattr(asr_engine, "ready_count", 1 if asr_engine.initialized else 0)
+        if ready_count != last_ready and progress:
+            progress(f"ASR loading: {ready_count}/{total_count}")
+            last_ready = ready_count
+        if getattr(asr_engine, "fully_initialized", asr_engine.initialized):
+            return True
+        if process_events:
+            QApplication.processEvents()
+        time.sleep(0.1)
+    return bool(getattr(asr_engine, "fully_initialized", asr_engine.initialized))
+
+
+def load_asr_with_retries(
+    attempts: int = 5,
+    attempt_timeout_sec: float = 150,
+    progress=None,
+    process_events: bool = False,
+) -> tuple[ASRFallbackEngine | None, list[str]]:
+    messages: list[str] = []
+    asr_engine: ASRFallbackEngine | None = None
+    for attempt in range(1, attempts + 1):
+        if asr_engine is None or (not asr_engine.loading and not asr_engine.initialized):
+            asr_engine = create_asr_engine()
+            asr_engine.init_async()
+        if progress:
+            progress(f"Loading ASR models, attempt {attempt}/{attempts}...")
+        if wait_for_asr_ready(
+            asr_engine,
+            timeout_sec=attempt_timeout_sec,
+            progress=progress,
+            process_events=process_events,
+        ):
+            ready_count = getattr(asr_engine, "ready_count", 1)
+            total_count = getattr(asr_engine, "total_count", 1)
+            messages.append(f"ASR ready {ready_count}/{total_count}")
+            return asr_engine, messages
+        ready_count = getattr(asr_engine, "ready_count", 1 if asr_engine.initialized else 0)
+        total_count = getattr(asr_engine, "total_count", 1)
+        err = (getattr(asr_engine, "error", "") or "").strip()
+        if err:
+            messages.append(f"ASR attempt {attempt} failed: {err.splitlines()[0]}")
+            asr_engine = None
+        else:
+            messages.append(f"ASR attempt {attempt} timed out: {ready_count}/{total_count}")
+        if progress and attempt < attempts:
+            progress("ASR is still not ready. Retrying...")
+        if process_events:
+            QApplication.processEvents()
+        time.sleep(1.0)
+    return None, messages
 
 
 class WangcaiMainWindow(QMainWindow):
@@ -165,7 +402,7 @@ class WangcaiMainWindow(QMainWindow):
         self.store = SessionStore()
         startup_log("SessionStore ready")
         self.glossary_store = GlossaryStore()
-        self.context_manager = ContextManager(max_chars=6000)
+        self.context_manager = ContextManager(max_chars=6000, max_pairs=4)
         self.translator = translator or TranslationPool()
         startup_log("TranslationPool placeholder ready")
         self.asr_engine = asr_engine
@@ -174,9 +411,16 @@ class WangcaiMainWindow(QMainWindow):
         self.translation_health = {"zh_en": "unknown", "en_zh": "unknown"}
 
         self.current_session: SessionRecord | None = None
+        self.session_hotwords: list[str] = []
         self.current_speaker = 1
         self.is_running = False
         self.paused = False
+        self.asr_warmup_until = 0.0
+        self.asr_warmup_seconds = 3
+        self.asr_warmup_timer = QTimer()
+        self.asr_warmup_timer.setInterval(250)
+        self.asr_warmup_timer.timeout.connect(self._update_asr_warmup_status)
+        self.asr_warmup_dialog = None
         self.recorder = None
         self.workers: list[AsyncTranslationWorker] = []
         self.qwen_enhancer = QwenEnhancer()
@@ -216,7 +460,7 @@ class WangcaiMainWindow(QMainWindow):
         self.demo_prompt_hidden = False
         self.asr_flush_timer = QTimer()
         self.asr_flush_timer.setSingleShot(True)
-        self.asr_flush_timer.setInterval(1800)
+        self.asr_flush_timer.setInterval(350)
         self.asr_flush_timer.timeout.connect(self._flush_asr_buffer_timeout)
         self.asr_sentence_received.connect(self._handle_asr_sentence)
         self.asr_activity_received.connect(self._handle_asr_activity)
@@ -236,7 +480,6 @@ class WangcaiMainWindow(QMainWindow):
             QTimer.singleShot(150, self._start_runtime_loader)
         else:
             QTimer.singleShot(900, self._show_startup_overview)
-        QTimer.singleShot(1200, self._start_qwen_loader)
         for delay in (250, 1000, 2500):
             QTimer.singleShot(delay, self._force_visible)
 
@@ -886,6 +1129,7 @@ class WangcaiMainWindow(QMainWindow):
         for entry in entries:
             self._add_entry_item(entry)
         self._update_empty_state()
+        self._load_session_hotwords()
         self.status_bar.showMessage(f"当前会议：{self.current_session.name}")
 
     def _update_empty_state(self) -> None:
@@ -965,7 +1209,7 @@ class WangcaiMainWindow(QMainWindow):
         if device_index is None:
             QMessageBox.warning(self, "麦克风不可用", "未找到可用麦克风输入设备")
             return None
-        return VoiceRecorder(
+        return SpectralVoiceFilterRecorder(
             device_index=device_index,
             sample_rate=16000,
             asr_engine=self.asr_engine,
@@ -977,9 +1221,14 @@ class WangcaiMainWindow(QMainWindow):
             noise_level=self.noise_level,
             mic_gain=self.mic_gain,
             auto_audio_tune=self.auto_audio_tune,
+            suppress_until=self.asr_warmup_until,
         )
 
     def on_start(self) -> None:
+        if self.is_running:
+            if self.paused:
+                self.on_pause()
+            return
         if self._main_chain_locked():
             QMessageBox.information(self, "Busy", "Background summary is running. Please wait.")
             return
@@ -992,16 +1241,20 @@ class WangcaiMainWindow(QMainWindow):
             QMessageBox.warning(self, "ASR 未就绪", "ASR 模型尚未加载完成")
             return
         try:
+            self.is_running = True
+            self.paused = False
+            self._begin_asr_warmup()
             self.recorder = self._create_recorder()
             if not self.recorder:
+                self.is_running = False
+                self._end_asr_warmup()
                 return
             self.recorder.start()
         except Exception as exc:
+            self.is_running = False
+            self._end_asr_warmup()
             QMessageBox.warning(self, "启动失败", f"启动录音失败：{exc}")
             return
-        self.is_running = True
-        self.paused = False
-        self.status_bar.showMessage("旺财正在聆听...")
         self._refresh_runtime_status()
 
     def _fullscreen_control_text(self) -> str:
@@ -1027,15 +1280,19 @@ class WangcaiMainWindow(QMainWindow):
             self.status_bar.showMessage("已暂停录音")
         else:
             try:
+                self.paused = False
+                self._begin_asr_warmup()
                 self.recorder = self._create_recorder()
                 if not self.recorder:
+                    self.paused = True
+                    self._end_asr_warmup()
                     return
                 self.recorder.start()
             except Exception as exc:
+                self.paused = True
+                self._end_asr_warmup()
                 QMessageBox.warning(self, "恢复失败", f"恢复录音失败：{exc}")
                 return
-            self.paused = False
-            self.status_bar.showMessage("继续聆听...")
         self._refresh_runtime_status()
 
     def on_reset(self) -> None:
@@ -1043,6 +1300,7 @@ class WangcaiMainWindow(QMainWindow):
         if self.recorder:
             self.recorder.stop()
             self.recorder = None
+        self._end_asr_warmup()
         self._safely_cancel_workers()
         self.current_speaker = 1
         self.is_running = False
@@ -1052,6 +1310,42 @@ class WangcaiMainWindow(QMainWindow):
         self.refresh_sessions()
         self.load_session(self.current_session.id)
         self.status_bar.showMessage("会议已结束，已进入新会议")
+        self._refresh_runtime_status()
+
+    def _begin_asr_warmup(self) -> None:
+        self.demo_prompt_hidden = True
+        self._update_empty_state()
+        self.asr_warmup_until = time.time() + float(self.asr_warmup_seconds)
+        if self.asr_warmup_dialog is None:
+            self.asr_warmup_dialog = WarmupDialog(self)
+        self.asr_warmup_dialog.set_remaining(self.asr_warmup_seconds)
+        self.asr_warmup_dialog.show()
+        self.asr_warmup_dialog.raise_()
+        self.asr_warmup_dialog.activateWindow()
+        self.asr_warmup_timer.start()
+        self._update_asr_warmup_status()
+
+    def _end_asr_warmup(self) -> None:
+        self.asr_warmup_until = 0.0
+        self.asr_warmup_timer.stop()
+        if self.asr_warmup_dialog:
+            self.asr_warmup_dialog.close()
+            self.asr_warmup_dialog = None
+
+    def _asr_warming_up(self) -> bool:
+        return bool(self.is_running and not self.paused and time.time() < self.asr_warmup_until)
+
+    def _update_asr_warmup_status(self) -> None:
+        if not self._asr_warming_up():
+            self._end_asr_warmup()
+            if self.is_running and not self.paused:
+                self.status_bar.showMessage("旺财正在聆听...")
+                self._refresh_runtime_status()
+            return
+        remaining = max(1, int(round(self.asr_warmup_until - time.time())))
+        if self.asr_warmup_dialog:
+            self.asr_warmup_dialog.set_remaining(remaining)
+        self.status_bar.showMessage(f"麦克风预热中：{remaining}s，正在收音校准，预热结束后开始显示")
         self._refresh_runtime_status()
 
     def on_demo(self) -> None:
@@ -1074,20 +1368,136 @@ class WangcaiMainWindow(QMainWindow):
         for text in samples:
             self._translate_and_display(text, is_manual=True)
 
+    def _session_glossary_terms(self) -> list[GlossaryTerm]:
+        if not self.current_session:
+            return []
+        rows = self.store.list_terms(self.current_session.id, "glossary")
+        return [GlossaryTerm(row.source, row.target, row.note) for row in rows]
+
+    def _save_session_glossary_terms(self, terms: list[GlossaryTerm]) -> None:
+        if not self.current_session:
+            self._ensure_session()
+        if not self.current_session:
+            return
+        rows = [
+            SessionTermRecord(self.current_session.id, "glossary", term.source, term.target, term.note)
+            for term in terms
+        ]
+        self.store.replace_terms(self.current_session.id, "glossary", rows)
+
+    def _session_hotword_terms(self) -> list[SessionTermRecord]:
+        if not self.current_session:
+            return []
+        return self.store.list_terms(self.current_session.id, "hotword")
+
+    def _load_session_hotwords(self) -> None:
+        self.session_hotwords = [row.source for row in self._session_hotword_terms() if row.source.strip()]
+
+    def _save_session_hotwords(self, words: list[str]) -> None:
+        if not self.current_session:
+            self._ensure_session()
+        if not self.current_session:
+            return
+        rows = [
+            SessionTermRecord(self.current_session.id, "hotword", word.strip(), "", "")
+            for word in words
+            if word.strip()
+        ]
+        self.store.replace_terms(self.current_session.id, "hotword", rows)
+        self._load_session_hotwords()
+
+    def _session_glossary_prompt_lines(self, limit: int = 60) -> list[str]:
+        lines = []
+        for term in self._session_glossary_terms()[:limit]:
+            suffix = f" ({term.note})" if term.note else ""
+            lines.append(f"- {term.source} => {term.target}{suffix}")
+        return lines
+
+    @staticmethod
+    def _pinyin_code(text: str, tones: bool = False) -> str:
+        style = Style.TONE3 if tones else Style.NORMAL
+        return "".join(lazy_pinyin(text, style=style, errors="ignore")).lower()
+
+    @staticmethod
+    def _near_pinyin_code(code: str) -> str:
+        code = re.sub(r"\d", "", code.lower())
+        return (
+            code.replace("zh", "z")
+            .replace("ch", "c")
+            .replace("sh", "s")
+            .replace("ang", "an")
+            .replace("eng", "en")
+            .replace("ing", "in")
+        )
+
+    def _hotword_matches_window(self, window: str, hotword: str) -> bool:
+        if not window or not hotword or window == hotword or len(window) != len(hotword):
+            return False
+        window_tone = self._pinyin_code(window, tones=True)
+        hotword_tone = self._pinyin_code(hotword, tones=True)
+        if not window_tone or not hotword_tone:
+            return False
+        if window_tone == hotword_tone:
+            return True
+        window_plain = self._pinyin_code(window)
+        hotword_plain = self._pinyin_code(hotword)
+        if window_plain == hotword_plain:
+            return True
+        return self._near_pinyin_code(window_plain) == self._near_pinyin_code(hotword_plain)
+
+    def _apply_session_hotwords(self, text: str) -> str:
+        if not text or not self.session_hotwords:
+            return text
+        out = text
+        for hotword in sorted(self.session_hotwords, key=len, reverse=True):
+            hotword = hotword.strip()
+            if len(hotword) < 2 or hotword in out:
+                continue
+            best_start = -1
+            for start in range(0, max(0, len(out) - len(hotword)) + 1):
+                window = out[start:start + len(hotword)]
+                if not re.fullmatch(r"[\u4e00-\u9fff]+", window):
+                    continue
+                if self._hotword_matches_window(window, hotword):
+                    best_start = start
+                    break
+            if best_start >= 0:
+                out = out[:best_start] + hotword + out[best_start + len(hotword):]
+        return out
+
     def on_glossary(self) -> None:
         dialog = QDialog(self)
-        dialog.setWindowTitle("会议术语表")
-        dialog.resize(620, 460)
+        dialog.setWindowTitle("会议术语和 ASR 热词")
+        dialog.resize(700, 520)
         layout = QVBoxLayout(dialog)
-        intro = QLabel("每行一个术语：原文 => 译文。可在末尾用 # 添加备注。")
+        tabs = QTabWidget()
+
+        glossary_page = QWidget()
+        glossary_layout = QVBoxLayout(glossary_page)
+        intro = QLabel("术语表跟随当前 session。每行一个术语：原文 => 译文。可在末尾用 # 添加备注。")
         intro.setWordWrap(True)
         editor = QTextEdit()
         editor.setPlaceholderText("示例：\n旺财 => Wangcai\n推流 => stream publishing # 保留技术说法")
         lines = []
-        for term in self.glossary_store.load_terms():
+        for term in self._session_glossary_terms():
             suffix = f" # {term.note}" if term.note else ""
             lines.append(f"{term.source} => {term.target}{suffix}")
         editor.setPlainText("\n".join(lines))
+        glossary_layout.addWidget(intro)
+        glossary_layout.addWidget(editor, 1)
+
+        hotword_page = QWidget()
+        hotword_layout = QVBoxLayout(hotword_page)
+        hotword_intro = QLabel("ASR 热词跟随当前 session。每行一个词，用于同音/近音候选优先保护，例如：治沙。")
+        hotword_intro.setWordWrap(True)
+        hotword_editor = QTextEdit()
+        hotword_editor.setPlaceholderText("示例：\n治沙\n防沙治沙\n荒漠化治理")
+        hotword_editor.setPlainText("\n".join(row.source for row in self._session_hotword_terms()))
+        hotword_layout.addWidget(hotword_intro)
+        hotword_layout.addWidget(hotword_editor, 1)
+
+        tabs.addTab(glossary_page, "术语表")
+        tabs.addTab(hotword_page, "ASR 热词")
 
         button_row = QHBoxLayout()
         save_btn = QPushButton("保存")
@@ -1096,8 +1506,7 @@ class WangcaiMainWindow(QMainWindow):
         button_row.addStretch()
         button_row.addWidget(cancel_btn)
         button_row.addWidget(save_btn)
-        layout.addWidget(intro)
-        layout.addWidget(editor, 1)
+        layout.addWidget(tabs, 1)
         layout.addLayout(button_row)
 
         def save_terms() -> None:
@@ -1116,8 +1525,20 @@ class WangcaiMainWindow(QMainWindow):
                 source, target = [part.strip() for part in line.split("=>", 1)]
                 if source and target:
                     terms.append(GlossaryTerm(source, target, note))
-            self.glossary_store.save_terms(terms)
-            self.status_bar.showMessage(f"术语表已保存：{len(terms)} 条")
+            hotwords = []
+            seen_hotwords = set()
+            for raw_line in hotword_editor.toPlainText().splitlines():
+                word = raw_line.strip()
+                if not word or word.startswith("#"):
+                    continue
+                if "#" in word:
+                    word = word.split("#", 1)[0].strip()
+                if word and word not in seen_hotwords:
+                    seen_hotwords.add(word)
+                    hotwords.append(word)
+            self._save_session_glossary_terms(terms)
+            self._save_session_hotwords(hotwords)
+            self.status_bar.showMessage(f"术语表已保存：{len(terms)} 条；ASR 热词：{len(hotwords)} 条")
             dialog.accept()
 
         save_btn.clicked.connect(save_terms)
@@ -1169,10 +1590,6 @@ class WangcaiMainWindow(QMainWindow):
         if not entries:
             QMessageBox.information(self, "Info", "Current session has no records.")
             return
-        if not self.qwen_ready:
-            self._start_qwen_loader()
-            self.status_bar.showMessage("Qwen is still loading. Please try Summary again in a moment.")
-            return
         lines = []
         for entry in entries:
             lines.append(
@@ -1182,6 +1599,13 @@ class WangcaiMainWindow(QMainWindow):
             )
         safe_name = self._safe_output_name(self.current_session.name)
         default_path = APP_DIR / "outputs" / f"{safe_name}_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+        if not self.qwen_ready:
+            if not self.qwen_enhancer.load(timeout_sec=120):
+                QMessageBox.warning(self, "Qwen summary failed", self.qwen_enhancer.last_error or "Qwen load failed")
+                self.qwen_enhancer.stop()
+                self.qwen_ready = False
+                return
+            self.qwen_ready = True
         worker = QwenSummaryWorker(self.qwen_enhancer, lines, default_path)
         self.background_task_running = True
         self.start_btn.setEnabled(False)
@@ -1227,10 +1651,21 @@ class WangcaiMainWindow(QMainWindow):
             self.mic_gain_value.setText(f"{self.mic_gain:.1f}x")
             self.noise_level_value.setText(f"{self.noise_level:.1f}")
         name = info.get("state", "")
-        if name in {"listening", "speaking"} and not self.asr_text_buffer:
-            self._update_asr_skeleton(info)
+        if self._asr_warming_up():
+            return
+        if name == "partial":
+            partial_text = str(info.get("text") or "").strip()
+            if partial_text:
+                self._update_asr_preview(partial_text, kind="partial")
+            return
+        if name in {"listening", "speaking"}:
+            if name == "listening" and not bool(info.get("voice_confirmed")):
+                return
+            if not self.asr_text_buffer and self._preview_kind() in {"", "skeleton"}:
+                self._update_asr_skeleton(info)
+            return
 
-        elif name == "idle" and not self.asr_text_buffer and self.asr_preview_item is not None:
+        if name == "idle" and not self.asr_text_buffer and self.asr_preview_item is not None:
             data = self.asr_preview_item.data(Qt.UserRole) or {}
             source_text = str(data.get("source_text", ""))
             if not data.get("translated_text") and data.get("preview_kind") == "skeleton":
@@ -1239,39 +1674,66 @@ class WangcaiMainWindow(QMainWindow):
     def _handle_asr_sentence(self, original_text, processed_text, audio_np, duration, is_new_speaker=False) -> None:
         if not self.is_running or self.paused:
             return
+        if self._asr_warming_up():
+            return
         text = processed_text or original_text or ""
+        text = self._apply_session_hotwords(text)
         if len(text.strip()) < 2:
             return
         self._buffer_asr_text(text, is_new_speaker=is_new_speaker)
 
     def _buffer_asr_text(self, text: str, is_new_speaker=False) -> None:
-        if is_new_speaker:
-            self._flush_asr_buffer(force=True)
-            self.asr_buffer_new_speaker = True
-        if not self.asr_text_buffer:
-            self.asr_buffer_started_at = time.time()
-        self.asr_text_buffer.append(text)
-        buffered = self._joined_asr_buffer()
-        self._update_asr_preview(buffered, kind="text")
-        if self._should_flush_asr_buffer(buffered):
-            self._flush_asr_buffer(force=True)
-        else:
-            self.asr_flush_timer.start()
+        text = (text or "").strip()
+        if not text:
+            return
+        self.asr_text_buffer = []
+        self.asr_flush_timer.stop()
+        preview_item = self.asr_preview_item
+        self.asr_preview_item = None
+        self.asr_skeleton_blocks = 0
+        self.asr_skeleton_target_blocks = 0
+        self.asr_last_skeleton_update = 0.0
+        self._translate_and_display(text, is_new_speaker=is_new_speaker, existing_item=preview_item)
 
     def _joined_asr_buffer(self) -> str:
-        return " ".join(part for part in self.asr_text_buffer if part is not None)
+        return "  ".join(part for part in self.asr_text_buffer if part is not None)
+
+    def _split_at_pause_after_chars(self, text: str, min_chars: int = 12) -> tuple[str, str] | None:
+        compact_count = 0
+        last_end = 0
+        for match in re.finditer(r"\s{2,}", text):
+            compact_count += len(re.sub(r"\s+", "", text[last_end:match.start()]))
+            if compact_count >= min_chars:
+                head = text[:match.start()].strip()
+                tail = text[match.end():].strip()
+                if head:
+                    return head, tail
+            last_end = match.end()
+        return None
+
+    def _flush_buffer_until_pause_boundary(self) -> bool:
+        text = self._joined_asr_buffer()
+        split = self._split_at_pause_after_chars(text, min_chars=12)
+        if not split:
+            return False
+        head, tail = split
+        preview_item = self.asr_preview_item
+        self.asr_preview_item = None
+        self.asr_skeleton_blocks = 0
+        self.asr_skeleton_target_blocks = 0
+        self.asr_last_skeleton_update = 0.0
+        self.asr_flush_timer.stop()
+        self._translate_and_display(head, is_new_speaker=self.asr_buffer_new_speaker, existing_item=preview_item)
+        self.asr_buffer_new_speaker = False
+        self.asr_text_buffer = [tail] if tail else []
+        self.asr_buffer_started_at = time.time() if tail else 0.0
+        if tail:
+            self._update_asr_preview(tail, kind="text")
+            self.asr_flush_timer.start()
+        return True
 
     def _should_flush_asr_buffer(self, text: str) -> bool:
-        if not text.strip():
-            return False
-        if len(text) >= 180:
-            return True
-        if time.time() - self.asr_buffer_started_at >= 2.8:
-            return True
-        if len(text) < 12:
-            return False
-        target_lang = self._detect_target_lang(text)
-        return self.translator.is_translation_ready(text, target_lang=target_lang)
+        return False
 
     def _flush_asr_buffer_timeout(self) -> None:
         self._flush_asr_buffer(force=True)
@@ -1290,13 +1752,11 @@ class WangcaiMainWindow(QMainWindow):
         self.asr_skeleton_blocks = 0
         self.asr_skeleton_target_blocks = 0
         self.asr_last_skeleton_update = 0.0
-        for index, chunk in enumerate(self._split_recognized_text(text)):
-            reuse_item = preview_item if index == 0 else None
-            self._translate_and_display(chunk, is_new_speaker=new_speaker and index == 0, existing_item=reuse_item)
+        self._translate_and_display(text, is_new_speaker=new_speaker, existing_item=preview_item)
 
     def _skeleton_text(self, blocks: int) -> str:
         blocks = max(3, min(48, int(blocks)))
-        return " ".join("▉" for _ in range(blocks))
+        return " ".join("\u25a0" for _ in range(blocks))
 
     def _update_asr_skeleton(self, info: dict) -> None:
         now = time.time()
@@ -1312,7 +1772,10 @@ class WangcaiMainWindow(QMainWindow):
                 max(self.asr_skeleton_target_blocks, 3),
             )
             self.asr_last_skeleton_update = now
-        self._update_asr_preview(self._skeleton_text(self.asr_skeleton_blocks), kind="skeleton")
+        buffered = self._joined_asr_buffer()
+        skeleton = self._skeleton_text(self.asr_skeleton_blocks)
+        preview = f"{buffered}  {skeleton}".strip() if buffered else skeleton
+        self._update_asr_preview(preview, kind="skeleton")
 
     def _update_asr_preview(self, text: str, kind: str = "text") -> None:
         if not text:
@@ -1335,6 +1798,12 @@ class WangcaiMainWindow(QMainWindow):
             self._refresh_entry_widget(self.asr_preview_item, data, pending=True)
         self._update_empty_state()
         self._schedule_scroll_log_to_bottom()
+
+    def _preview_kind(self) -> str:
+        if self.asr_preview_item is None:
+            return ""
+        data = self.asr_preview_item.data(Qt.UserRole) or {}
+        return str(data.get("preview_kind") or "")
 
     def _clear_asr_preview(self) -> None:
         item = self.asr_preview_item
@@ -1383,7 +1852,7 @@ class WangcaiMainWindow(QMainWindow):
 
         history = self.store.list_entries(self.current_session.id)
         context_pairs = [] if is_new_speaker else self.context_manager.build(history, target_lang=target_lang)
-        glossary_lines = self.glossary_store.prompt_lines()
+        glossary_lines = self._session_glossary_prompt_lines()
         worker = AsyncTranslationWorker(self.translator)
         worker.prepare(text, context_pairs, target_lang=target_lang, glossary_lines=glossary_lines)
         worker.token_received.connect(lambda token, it=item: self._update_item_text(it, token))
@@ -1419,7 +1888,6 @@ class WangcaiMainWindow(QMainWindow):
         item.setData(Qt.UserRole, data)
         self.refresh_sessions()
         self._update_empty_state()
-        self._maybe_start_qwen_patch(item, entry.id, data)
 
     def _translation_looks_bad(self, text: str) -> bool:
         cleaned = (text or "").strip()
@@ -1430,25 +1898,7 @@ class WangcaiMainWindow(QMainWindow):
         return visible_count >= 6 and question_count / max(visible_count, 1) > 0.55
 
     def _maybe_start_qwen_patch(self, item, entry_id: str, data: dict) -> None:
-        if not self.qwen_ready or self.qwen_patch_busy or self.background_task_running:
-            return
-        source_text = str(data.get("source_text") or "").strip()
-        translated_text = str(data.get("translated_text") or "").strip()
-        if len(source_text) < 3 or len(translated_text) < 3:
-            return
-        worker = QwenPatchWorker(
-            self.qwen_enhancer,
-            entry_id,
-            source_text,
-            translated_text,
-            str(data.get("target_lang") or "en"),
-        )
-        self.qwen_patch_busy = True
-        worker.finished_patch.connect(lambda result, it=item, w=worker: self._on_qwen_patch_finished(w, it, result))
-        worker.error_occurred.connect(lambda err, w=worker: self._on_qwen_patch_error(w, err))
-        worker.finished.connect(lambda w=worker: self._cleanup_qwen_worker(w))
-        self.qwen_workers.append(worker)
-        worker.start()
+        return
 
     def _validate_qwen_patch(self, original_source: str, original_translation: str, result: dict) -> tuple[str, str] | None:
         patches = result.get("patches") or []
@@ -1515,7 +1965,7 @@ class WangcaiMainWindow(QMainWindow):
             f"{data.get('translated_text', '')}"
         )
 
-    def _split_recognized_text(self, text: str, max_chars: int = 120) -> list[str]:
+    def _split_recognized_text(self, text: str, max_chars: int = 45) -> list[str]:
         pieces = re.split(r"(?<=[。！？!?；;])\s*|(?<=[.?!])\s+", text.strip())
         chunks: list[str] = []
         for piece in pieces:
@@ -1527,9 +1977,20 @@ class WangcaiMainWindow(QMainWindow):
             if len(bare) <= 2 and chunks:
                 chunks[-1] = (chunks[-1] + " " + piece).strip()
                 continue
-            while len(piece) > max_chars:
+            while len(re.sub(r"\s+", "", piece)) > max_chars:
                 cut = piece.rfind(" ", 0, max_chars)
-                if cut < max_chars * 0.45:
+                if cut < max_chars * 0.40:
+                    soft = max(
+                        piece.rfind("，", 0, max_chars),
+                        piece.rfind(",", 0, max_chars),
+                        piece.rfind("、", 0, max_chars),
+                        piece.rfind("；", 0, max_chars),
+                        piece.rfind(";", 0, max_chars),
+                        piece.rfind("：", 0, max_chars),
+                        piece.rfind(":", 0, max_chars),
+                    )
+                    cut = soft + 1 if soft >= int(max_chars * 0.40) else max_chars
+                if cut <= 0:
                     cut = max_chars
                 chunks.append(piece[:cut].strip())
                 piece = piece[cut:].strip()
@@ -2091,12 +2552,16 @@ class WangcaiMainWindow(QMainWindow):
     def _on_qwen_summary_finished(self, worker, path: str, text: str) -> None:
         self._close_summary_loading()
         self._unlock_background_task()
+        self.qwen_enhancer.stop()
+        self.qwen_ready = False
         self.status_bar.showMessage(f"Summary exported: {path}")
         QMessageBox.information(self, "Summary", f"Exported:\n{path}")
 
     def _on_qwen_summary_error(self, worker, err: str) -> None:
         self._close_summary_loading()
         self._unlock_background_task()
+        self.qwen_enhancer.stop()
+        self.qwen_ready = False
         QMessageBox.warning(self, "Qwen summary failed", err)
 
     def _safely_cancel_workers(self) -> None:
@@ -2148,7 +2613,11 @@ class WangcaiMainWindow(QMainWindow):
         zh_en = self.translation_health.get("zh_en", "unknown")
         en_zh = self.translation_health.get("en_zh", "unknown")
         quality_text = f"中英 {zh_en} / 英中 {en_zh}"
-        mic_text = "录音中" if self.is_running and not self.paused else ("已暂停" if self.is_running else "待命")
+        mic_text = (
+            "预热中"
+            if self._asr_warming_up()
+            else ("录音中" if self.is_running and not self.paused else ("已暂停" if self.is_running else "待命"))
+        )
         self.device_status.setText(
             f"麦克风：{mic_text}\n"
             f"麦克风增益：{self.mic_gain:.1f}x\n"
@@ -2173,6 +2642,11 @@ class WangcaiMainWindow(QMainWindow):
         self._safely_cancel_workers()
         if self.qwen_enhancer:
             self.qwen_enhancer.stop()
+        if self.asr_engine:
+            try:
+                self.asr_engine.close()
+            except Exception:
+                pass
         if self.translator:
             self.translator.stop()
         self.store.close()
@@ -2192,24 +2666,24 @@ def bootstrap_components(app: QApplication):
         startup_messages.append(translator.last_error or "本地翻译模型未就绪")
 
     loading.set_step("加载 ASR 模型...")
-    asr_engine = None
-    try:
-        asr_engine = ASRFallbackEngine(
-            model_dir=str(MODELS_DIR / "sherpa-onnx-paraformer-zh-2023-09-14"),
-            en_model_dir=str(MODELS_DIR / "en"),
+    asr_engine, asr_messages = load_asr_with_retries(
+        attempts=5,
+        attempt_timeout_sec=150,
+        progress=loading.set_step,
+        process_events=True,
+    )
+    startup_messages.extend(asr_messages)
+    if not asr_engine:
+        loading.close()
+        detail = "\n".join(asr_messages[-5:]) or "ASR model loading failed."
+        QMessageBox.critical(
+            None,
+            "ASR 加载失败",
+            "ASR 模型多次加载仍未成功，旺财不会进入主界面。\n\n"
+            "请确认安装目录在 SSD 或本机硬盘，模型文件完整，然后重新启动。\n\n"
+            f"{detail}",
         )
-        asr_engine.init_async()
-        deadline = time.time() + 90
-        while not getattr(asr_engine, "fully_initialized", asr_engine.initialized) and time.time() < deadline:
-            app.processEvents()
-            time.sleep(0.1)
-        ready_count = getattr(asr_engine, "ready_count", 1 if asr_engine.initialized else 0)
-        total_count = getattr(asr_engine, "total_count", 1)
-        startup_messages.append(
-            f"ASR 热备已加载 {ready_count}/{total_count}" if asr_engine.initialized else "ASR 加载超时"
-        )
-    except Exception as exc:
-        startup_messages.append(f"ASR 加载失败：{exc}")
+        raise RuntimeError("ASR preload failed: " + detail)
 
     loading.set_step("准备会议工作台...")
     app.processEvents()
@@ -2226,16 +2700,24 @@ if __name__ == "__main__":
         PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:
         pass
-    window = WangcaiMainWindow()
-    startup_log("window constructed")
-    window.show()
-    window.raise_()
-    window.activateWindow()
-    startup_log(f"window.show called visible={window.isVisible()}")
-    code = app.exec()
-    startup_log(f"app.exec returned {code}")
+    code = 1
     try:
-        PID_PATH.unlink(missing_ok=True)
-    except Exception:
-        pass
+        translator, asr_engine, startup_messages = bootstrap_components(app)
+        window = WangcaiMainWindow(
+            translator=translator,
+            asr_engine=asr_engine,
+            startup_messages=startup_messages,
+        )
+        startup_log("window constructed")
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        startup_log(f"window.show called visible={window.isVisible()}")
+        code = app.exec()
+        startup_log(f"app.exec returned {code}")
+    finally:
+        try:
+            PID_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
     sys.exit(code)

@@ -50,6 +50,7 @@ class PhoneticIMEBridge:
         self._adapter = None
         self._phonetic_recognizer = None
         self._rime_proc = None
+        self._rime_strict_proc = None
         self._dict_validator = DictValidator()
         self._rime_codes: set[str] | None = None
 
@@ -96,14 +97,19 @@ class PhoneticIMEBridge:
         en_decode.DEFAULT_MODEL = PHONETIC_MODEL
         self._adapter = en_decode.HallelujahAdapter()
         self._phonetic_recognizer = export_phonetic_layer.make_recognizer(PHONETIC_MODEL)
+        self._rime_strict_proc = self._start_rime_server(rime_probe, "wangcai_master_tone_strict")
         self._rime_proc = self._start_rime_server(rime_probe, "wangcai_master_strict_trained")
         self._ready = True
 
     def close(self) -> None:
         with self.lock:
-            proc = self._rime_proc
+            procs = [self._rime_proc, self._rime_strict_proc]
             self._rime_proc = None
-            if proc and proc.poll() is None:
+            self._rime_strict_proc = None
+            self._ready = False
+            for proc in procs:
+                if not proc or proc.poll() is not None:
+                    continue
                 try:
                     if proc.stdin:
                         proc.stdin.write("__quit__\n")
@@ -143,12 +149,17 @@ class PhoneticIMEBridge:
             creationflags=creationflags,
         )
 
-    def _decode_rime_sentences(self, rime_probe, sentences: list[str]) -> list[tuple[str, str]]:
+    def _decode_rime_sentences(self, rime_probe, sentences: list[str], schema: str = "wangcai_master_strict_trained") -> list[tuple[str, str]]:
         if not sentences:
             return []
-        if not self._rime_proc or self._rime_proc.poll() is not None:
-            self._rime_proc = self._start_rime_server(rime_probe, "wangcai_master_strict_trained")
-        proc = self._rime_proc
+        if schema == "wangcai_master_tone_strict":
+            if not self._rime_strict_proc or self._rime_strict_proc.poll() is not None:
+                self._rime_strict_proc = self._start_rime_server(rime_probe, schema)
+            proc = self._rime_strict_proc
+        else:
+            if not self._rime_proc or self._rime_proc.poll() is not None:
+                self._rime_proc = self._start_rime_server(rime_probe, schema)
+            proc = self._rime_proc
         assert proc and proc.stdin and proc.stdout
         decoded: list[tuple[str, str]] = []
         for query in sentences:
@@ -183,9 +194,28 @@ class PhoneticIMEBridge:
 
     def _prefer_exact_tone_or_detone(self, code: str) -> str:
         clean = (code or "").replace(" ", "").lower()
-        if not clean or not re.search(r"\d", clean):
-            return clean
-        return clean if clean in self._load_rime_codes() else self._detone_code(clean)
+        return clean
+
+    def _detone_query(self, query: str) -> str:
+        return re.sub(r"\d", "", query or "")
+
+    def _decode_chinese_queries(self, rime_probe, sentences: list[str]) -> list[tuple[str, str]]:
+        if not sentences:
+            return []
+        strict = self._decode_rime_sentences(rime_probe, sentences, "wangcai_master_tone_strict")
+        need_detone = [not text for _, text in strict]
+        if not any(need_detone):
+            return strict
+
+        detone_queries = [self._detone_query(query) for query in sentences]
+        detone = self._decode_rime_sentences(rime_probe, detone_queries, "wangcai_master_tone_strict")
+        combined = [original if original[1] else fallback for original, fallback in zip(strict, detone)]
+        need_fuzzy = [not text for _, text in combined]
+        if not any(need_fuzzy):
+            return combined
+
+        fuzzy = self._decode_rime_sentences(rime_probe, detone_queries, "wangcai_master_strict_trained")
+        return [original if original[1] else fallback for original, fallback in zip(combined, fuzzy)]
 
     def _phonetic_group_to_query_parts(self, group: list[str]) -> list[str]:
         syllables = [str(item or "").replace(" ", "").lower() for item in group if item]
@@ -498,6 +528,101 @@ class PhoneticIMEBridge:
             sentences[-1].extend(self._phonetic_group_to_query_parts(current_group))
         return ["'".join(group for group in groups if group) for groups in sentences if groups]
 
+    @staticmethod
+    def _dynamic_boundary_pause_threshold(chars_since_break: int, high_ms: int, small_ms: int, start_chars: int = 12, full_chars: int = 30) -> int | None:
+        if chars_since_break < start_chars:
+            return None
+        high_ms = max(int(high_ms), int(small_ms))
+        small_ms = max(1, int(small_ms))
+        if chars_since_break >= full_chars:
+            return small_ms
+        ratio = (chars_since_break - start_chars) / max(1, full_chars - start_chars)
+        return int(round(high_ms - (high_ms - small_ms) * ratio))
+
+    @staticmethod
+    def _boundary_pause_events(boundary_rows: list[dict], small_ms: int = 220, high_ms: int = 650) -> list[dict]:
+        timed = [
+            row for row in boundary_rows
+            if row.get("token") and row.get("start_ms") is not None and row.get("end_ms") is not None
+        ]
+        if len(timed) < 2:
+            return []
+        events: list[dict] = []
+        chars_since_break = 0
+        for prev, cur in zip(timed, timed[1:]):
+            token = str(prev.get("token") or "").strip()
+            chars_since_break += max(1, len(token))
+            gap = max(0, int(cur["start_ms"]) - int(prev["end_ms"]))
+            if gap <= 0:
+                gap = max(0, int(cur["start_ms"]) - int(prev["start_ms"]))
+            threshold = PhoneticIMEBridge._dynamic_boundary_pause_threshold(chars_since_break, high_ms, small_ms)
+            if threshold is not None and gap >= threshold:
+                events.append({"kind": "sentence", "time_ms": int(cur["start_ms"]), "gap_ms": gap})
+                chars_since_break = 0
+        return events
+
+    @staticmethod
+    def _apply_boundary_events_to_units(rows: list[dict], boundary_rows: list[dict]) -> list[dict]:
+        events = PhoneticIMEBridge._boundary_pause_events(boundary_rows)
+        if not events:
+            return rows
+        tagged = [dict(row) for row in rows]
+        timed_indices = [
+            index for index, row in enumerate(tagged)
+            if row.get("token") and row.get("start_ms") is not None and row.get("end_ms") is not None
+        ]
+        if not timed_indices:
+            return rows
+        for event in events:
+            event_ms = int(event["time_ms"])
+            best_index = None
+            best_distance = None
+            for index in timed_indices:
+                distance = abs(int(tagged[index]["start_ms"]) - event_ms)
+                if best_distance is None or distance < best_distance:
+                    best_index = index
+                    best_distance = distance
+            if best_index is None or best_index <= 0:
+                continue
+            tagged[best_index]["pause_before"] = "sentence"
+            tagged[best_index]["pause_gap_ms"] = int(event["gap_ms"])
+        return tagged
+
+    def _sentence_queries_from_tagged_phonetic_rows(self, rows: list[dict], profile) -> list[str]:
+        timed = [
+            {
+                "token": str(row.get("token") or "").strip().lower(),
+                "start_ms": int(row.get("start_ms")),
+                "end_ms": int(row.get("end_ms")),
+                "pause_before": str(row.get("pause_before") or ""),
+            }
+            for row in rows
+            if row.get("token") and row.get("start_ms") is not None and row.get("end_ms") is not None
+        ]
+        if not timed:
+            return []
+        _, use_start_gap, small_pause_ms = self._effective_gaps(timed, profile)
+        sentences: list[list[str]] = [[]]
+        current_group = [timed[0]["token"]]
+        for prev, cur in zip(timed, timed[1:]):
+            token = cur["token"]
+            boundary_gap = max(0, int(cur["start_ms"]) - int(prev["end_ms"]))
+            gap = max(0, int(cur["start_ms"]) - int(prev["start_ms"] if use_start_gap else prev["end_ms"]))
+            if cur.get("pause_before") == "sentence" or boundary_gap >= profile.sentence_pause_ms:
+                if current_group:
+                    sentences[-1].extend(self._phonetic_group_to_query_parts(current_group))
+                sentences.append([])
+                current_group = [token]
+            elif gap >= small_pause_ms:
+                if current_group:
+                    sentences[-1].extend(self._phonetic_group_to_query_parts(current_group))
+                current_group = [token]
+            else:
+                current_group.append(token)
+        if current_group:
+            sentences[-1].extend(self._phonetic_group_to_query_parts(current_group))
+        return ["'".join(group for group in groups if group) for groups in sentences if groups]
+
     def decode_paraformer_tokens(self, token_rows: list[dict], mode: str = "mixed") -> str:
         self.init()
         import audio_phonetic_rime_probe as rime_probe
@@ -521,14 +646,7 @@ class PhoneticIMEBridge:
         profile = rime_probe.PROFILES.get(mode, rime_probe.PROFILES["mixed"])
         with self.lock:
             sentences = self._sentence_queries_from_text_rows(rows, profile)
-            decoded = self._decode_rime_sentences(rime_probe, sentences)
-            if any(not text for _, text in decoded):
-                fallback_sentences = [re.sub(r"\d", "", sentence) for sentence in sentences]
-                fallback_decoded = self._decode_rime_sentences(rime_probe, fallback_sentences)
-                decoded = [
-                    original if original[1] else fallback
-                    for original, fallback in zip(decoded, fallback_decoded)
-                ]
+            decoded = self._decode_chinese_queries(rime_probe, sentences)
             text = " ".join(text for _, text in decoded if text).strip()
             return self._restore_locked_words(text, locks)
 
@@ -571,33 +689,227 @@ class PhoneticIMEBridge:
     def _english_rows(rows: list[dict]) -> list[dict]:
         return [row for row in rows if str(row.get("lang")) == "en"]
 
-    def decode(self, audio_np: np.ndarray, sample_rate: int = 16000, mode: str = "mixed") -> str:
+    @staticmethod
+    def _clean_boundary_token(token: str) -> str:
+        token = str(token or "").strip()
+        if not token or re.fullmatch(r"<0x[0-9A-Fa-f]{2}>", token):
+            return ""
+        return token.replace("▁", " ").strip()
+
+    @staticmethod
+    def _restore_english_boundary_spaces(text: str, boundary_rows: list[dict]) -> str:
+        words = (text or "").strip().split()
+        if len(words) < 2 or not boundary_rows:
+            return " ".join(words)
+
+        clean_rows: list[tuple[dict, int]] = []
+        word_index = -1
+        for row in boundary_rows:
+            raw = str(row.get("token") or "")
+            token = PhoneticIMEBridge._clean_boundary_token(raw)
+            if not token or row.get("start_ms") is None:
+                continue
+            if raw.startswith((" ", "▁")) or word_index < 0:
+                word_index += 1
+            clean_rows.append((row, max(0, word_index)))
+        if len(clean_rows) < 2:
+            return " ".join(words)
+
+        word_starts: list[tuple[int, int]] = []
+        seen_words: set[int] = set()
+        for row, idx in clean_rows:
+            if idx in seen_words:
+                continue
+            seen_words.add(idx)
+            word_starts.append((idx, int(row["start_ms"])))
+        if len(word_starts) < 2:
+            return " ".join(words)
+
+        gaps = [
+            (cur_idx, max(0, cur_ms - prev_ms))
+            for (prev_idx, prev_ms), (cur_idx, cur_ms) in zip(word_starts, word_starts[1:])
+        ]
+        positive = [gap for _, gap in gaps if gap > 0]
+        if not positive:
+            return " ".join(words)
+
+        median_gap = statistics.median(positive)
+        p25_gap = float(np.percentile(positive, 25))
+        p75_gap = float(np.percentile(positive, 75))
+        p95_gap = float(np.percentile(positive, 95))
+        medium_threshold = max(p95_gap, p75_gap + (p75_gap - p25_gap) * 1.5, median_gap * 3.0)
+
+        cuts: set[int] = set()
+        for idx, gap in gaps:
+            if gap >= medium_threshold:
+                cuts.add(max(1, min(len(words) - 1, int(idx))))
+        if not cuts:
+            return " ".join(words)
+
+        chunks: list[list[str]] = []
+        start = 0
+        for cut in sorted(cuts):
+            if cut <= start:
+                continue
+            chunks.append(words[start:cut])
+            start = cut
+        chunks.append(words[start:])
+
+        merged: list[list[str]] = []
+        for chunk in chunks:
+            if not chunk:
+                continue
+            if merged and len("".join(chunk)) < 24:
+                merged[-1].extend(chunk)
+            else:
+                merged.append(chunk)
+        if len(merged) >= 2 and len("".join(merged[0])) < 24:
+            merged[1] = merged[0] + merged[1]
+            merged = merged[1:]
+        return "  ".join(" ".join(chunk) for chunk in merged).strip()
+
+    def decode(
+        self,
+        audio_np: np.ndarray,
+        sample_rate: int = 16000,
+        mode: str = "mixed",
+        boundary_rows: list[dict] | None = None,
+        english_boundary_rows: list[dict] | None = None,
+    ) -> str:
         self.init()
         import audio_phonetic_rime_probe as rime_probe
         import english_hallelujah_decode as en_decode
 
         with self.lock:
             data = self._export_phonetic_from_memory(audio_np, sample_rate)
-            units = rime_probe.rows_to_units(data["units"])
+            rows = self._apply_boundary_events_to_units(data["units"], boundary_rows or [])
+            units = rime_probe.rows_to_units(rows)
             if self._is_pure_english(data["units"]):
-                english_rows = self._english_rows(data["units"])
+                english_rows = self._english_rows(rows)
                 whole_query = " ".join(en_decode.rows_to_codes(english_rows))
                 exact_text = en_decode.decode_exact_query(whole_query, self._adapter)
                 if exact_text:
-                    return exact_text.strip()
+                    return self._restore_english_boundary_spaces(exact_text.strip(), english_boundary_rows or [])
                 sentences = rime_probe.segment_english_units(rime_probe.rows_to_units(english_rows), rime_probe.PROFILES["en"])
                 if not sentences:
                     sentences = [whole_query]
-                return en_decode.decode_queries(sentences, self._adapter).strip()
+                text = en_decode.decode_queries(sentences, self._adapter).strip()
+                return self._restore_english_boundary_spaces(text, english_boundary_rows or [])
             profile = rime_probe.PROFILES.get(mode, rime_probe.PROFILES["mixed"])
-            sentences = self._sentence_queries_from_phonetic_rows(data["units"], profile)
-            decoded = self._decode_rime_sentences(rime_probe, sentences)
-            if any(not text for _, text in decoded):
-                fallback_sentences = rime_probe.segment_units(rime_probe.detone_units(units), profile)
-                fallback_decoded = self._decode_rime_sentences(rime_probe, fallback_sentences)
-                decoded = [
-                    original if original[1] else fallback
-                    for original, fallback in zip(decoded, fallback_decoded)
-                ]
+            sentences = self._sentence_queries_from_tagged_phonetic_rows(rows, profile)
+            decoded = self._decode_chinese_queries(rime_probe, sentences)
             return " ".join(text for _, text in decoded if text).strip()
+
+    @staticmethod
+    def _text_similarity(a: str, b: str) -> float:
+        from difflib import SequenceMatcher
+
+        aa = re.sub(r"\s+", "", (a or "").lower())
+        bb = re.sub(r"\s+", "", (b or "").lower())
+        if not aa or not bb:
+            return 0.0
+        return SequenceMatcher(None, aa, bb).ratio()
+
+    def correct_text(
+        self,
+        base_text: str,
+        audio_np: np.ndarray,
+        sample_rate: int = 16000,
+        mode: str = "mixed",
+        boundary_rows: list[dict] | None = None,
+    ) -> str:
+        """Conservative IME correction layer.
+
+        The ASR text is the draft. Rime/Hallelujah may correct terms, but must
+        not rewrite the utterance when the phonetic candidate diverges.
+        """
+        base = (base_text or "").strip()
+        if not base:
+            return self.decode(audio_np, sample_rate, mode=mode, boundary_rows=boundary_rows)
+        try:
+            candidate = self.decode(audio_np, sample_rate, mode=mode, boundary_rows=boundary_rows)
+        except Exception:
+            return base
+        candidate = (candidate or "").strip()
+        if not candidate:
+            return base
+        if mode == "en" or self._is_pure_ascii_text(base):
+            return candidate if self._text_similarity(base, candidate) >= 0.72 else base
+
+        corrected = base
+        for _, term in self.extract_phonetic_terms(audio_np, sample_rate, mode=mode):
+            if not term or term in corrected or len(term) < 4:
+                continue
+            best_start = -1
+            best_len = 0
+            best_score = 0.0
+            length = len(term)
+            for start in range(0, max(0, len(corrected) - length) + 1):
+                window = corrected[start:start + length]
+                score = self._text_similarity(window, term)
+                if score > best_score:
+                    best_score = score
+                    best_start = start
+                    best_len = length
+            if best_start >= 0 and best_score >= 0.40:
+                corrected = corrected[:best_start] + term + corrected[best_start + best_len:]
+        return corrected
+
+    def decode_primary_text(
+        self,
+        base_text: str,
+        audio_np: np.ndarray,
+        sample_rate: int = 16000,
+        mode: str = "mixed",
+        boundary_rows: list[dict] | None = None,
+    ) -> str:
+        """Use phonetic IME as the primary Chinese/mixed output with guardrails."""
+        base = (base_text or "").strip()
+        if mode == "en" or self._is_pure_ascii_text(base):
+            return self.correct_text(base, audio_np, sample_rate, mode=mode, boundary_rows=boundary_rows)
+        try:
+            candidate = (self.decode(audio_np, sample_rate, mode=mode, boundary_rows=boundary_rows) or "").strip()
+        except Exception:
+            return base
+        if not candidate:
+            return base
+        if self._candidate_is_usable_primary(base, candidate):
+            return candidate
+        return base
+
+    @staticmethod
+    def _candidate_is_usable_primary(base: str, candidate: str) -> bool:
+        cand = (candidate or "").strip()
+        if not cand:
+            return False
+        visible = len([ch for ch in cand if not ch.isspace()])
+        if visible < 2:
+            return False
+        bad = cand.count("?") + cand.count("\ufffd")
+        if visible >= 6 and bad / max(visible, 1) > 0.25:
+            return False
+        if not base:
+            return True
+
+        base_visible = len([ch for ch in base if not ch.isspace()])
+        if base_visible >= 6:
+            ratio = visible / max(base_visible, 1)
+            if ratio < 0.45 or ratio > 2.2:
+                return False
+            if PhoneticIMEBridge._text_similarity(base, cand) < 0.62:
+                return False
+
+        base_en = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", base.lower())
+        cand_en = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", cand.lower())
+        if len(base_en) >= 2 and len(cand_en) < max(1, len(base_en) // 3):
+            return False
+        suspicious_chars = sum(cand.count(ch) for ch in "兀讷滇乐得")
+        if visible >= 8 and suspicious_chars / max(visible, 1) > 0.12:
+            return False
+        return True
+
+    @staticmethod
+    def _is_pure_ascii_text(text: str) -> bool:
+        letters = [ch for ch in text or "" if ch.isalpha()]
+        return bool(letters) and all(ord(ch) < 128 for ch in letters)
 
