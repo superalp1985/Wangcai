@@ -83,13 +83,13 @@ def write_wrappers(stage: Path, title: str) -> None:
         "chcp 65001 >nul\r\n"
         "call \"%~dp0start_wangcai.bat\"\r\n"
     )
-    (stage / f"一键安装{title}.bat").write_text(install, encoding="utf-8")
-    (stage / f"一键启动{title}.bat").write_text(start, encoding="utf-8")
+    (stage / "INSTALL_WANGCAI.bat").write_text(install, encoding="utf-8")
+    (stage / "LAUNCH_WANGCAI.bat").write_text(start, encoding="utf-8")
 
     install_readme = f"""旺财翻译 V5 {title} 一键安装说明
 
 1. 请先把整个压缩包解压到硬盘目录，不要直接在压缩包内运行。
-2. 双击“一键安装{title}.bat”。
+2. 双击 INSTALL_WANGCAI.bat。
 3. 安装脚本会把程序复制到：
    %PUBLIC%\\{title}
 4. 安装完成后会创建桌面快捷方式和开始菜单快捷方式，并自动启动。
@@ -106,7 +106,7 @@ def write_wrappers(stage: Path, title: str) -> None:
 安装和使用不需要另外安装 Python、CUDA、Visual C++ 运行库或其他依赖。
 如果 Windows 首次运行提示安全确认，请选择“更多信息”后确认运行。
 """
-    (stage / "安装说明.txt").write_text(install_readme, encoding="utf-8")
+    (stage / "INSTALL_README_CN.txt").write_text(install_readme, encoding="utf-8")
     (stage / "VERSION.txt").write_text(
         "Wangcai Translator V5\n"
         "Build date: 2026-12-07\n"
