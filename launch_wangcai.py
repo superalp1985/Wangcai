@@ -169,21 +169,25 @@ def verify_dependencies() -> None:
 
 def verify_runtime_files(splash: StartupSplash | None = None) -> None:
     sys.path.insert(0, str(ROOT))
-    from app_paths import find_llama_dir, find_translation_model
+    from app_paths import find_llama_dir, find_speech_enhancement_model, find_translation_model
 
     model = find_translation_model()
     llama = find_llama_dir() / "llama-server.exe"
+    noise_model = find_speech_enhancement_model()
     problems = []
     if not model.exists():
         problems.append(f"翻译模型缺失: {model}")
     if not llama.exists():
         problems.append(f"llama-server 缺失: {llama}")
+    if not noise_model.exists():
+        problems.append(f"AI 降噪模型缺失: {noise_model}")
     if problems:
         raise RuntimeError("; ".join(problems))
     if splash:
         splash.step(f"翻译模型: {model.name}", 30)
     log(f"translation model: {model}")
     log(f"llama runtime: {llama.parent}")
+    log(f"speech enhancement model: {noise_model}")
 
 
 def main() -> int:

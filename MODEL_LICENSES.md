@@ -6,14 +6,24 @@ card before redistribution.
 
 ## Translation Model
 
-### Tencent Hy-MT2-1.8B
+### Tencent Hy-MT3-1.8B
 
 - Purpose: local translation model.
-- Packaged path: `models/1.8q8/Hy-MT2-1.8B-Q8_0.gguf`
-- Upstream model card: https://huggingface.co/tencent/Hy-MT2-1.8B
+- Packaged path: `models/hy-mt3-1.8b/Hy-MT3-1.8B-Q8_0.gguf`
+- Upstream model card: https://huggingface.co/tencent/Hy-MT3-1.8B
 - License shown by upstream model card: Apache-2.0.
 - Notes: The packaged file is a GGUF quantization. Keep the quantization
   source/repository information with public releases when available.
+
+## Speech Enhancement Model
+
+### Ceva-IP DPDFNet 2
+
+- Purpose: neural speech enhancement before ASR.
+- Packaged path: `models/speech-enhancement/dpdfnet2.onnx`
+- Upstream model card: https://huggingface.co/Ceva-IP/DPDFNet
+- License shown by upstream model card: Apache-2.0.
+- Runtime: sherpa-onnx.
 
 ## Background Summary / Post-Edit Model
 

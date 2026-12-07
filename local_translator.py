@@ -157,6 +157,8 @@ class LocalTranslator:
             return False
 
     def _ensure_ready_or_restart(self) -> bool:
+        if self.loaded and self.process and self.process.poll() is None:
+            return True
         if self._server_ready():
             self.loaded = True
             return True
@@ -402,7 +404,11 @@ class TranslationPool:
             pass
 
     def _healthy_indices(self) -> list[int]:
-        return [idx for idx, inst in enumerate(self.instances) if inst._server_ready()]
+        return [
+            idx
+            for idx, inst in enumerate(self.instances)
+            if inst.loaded and inst.process and inst.process.poll() is None
+        ]
 
     @property
     def ready_count(self) -> int:

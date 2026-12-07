@@ -19,10 +19,152 @@ from english_asr_normalizer import EnglishASRNormalizer
 from app_paths import MODELS_DIR
 
 _ASR_RUNTIME_CACHE_LOCK = threading.RLock()
+_STREAMING_RECOGNIZER_CACHE: dict[tuple[str, bool, str], object] = {}
+_STREAMING_RECOGNIZER_LOCK = threading.RLock()
+_EN_WORD_SET = None
+_EN_WORD_LOCK = threading.Lock()
 
 
 def tempfile_dir() -> str:
     return os.environ.get("TEMP") or os.environ.get("TMP") or str(Path.home())
+
+
+def adaptive_segmentation_enabled() -> bool:
+    value = os.environ.get("WANGCAI_SEGMENTATION_MODE", "adaptive").strip().lower()
+    return value not in {"legacy", "old", "off", "0", "false"}
+
+
+def prewarm_streaming_asr_models() -> None:
+    """Load bilingual streaming recognizers once during app startup."""
+    for lang in ("zh", "en"):
+        recognizer = StreamingBoundaryRecognizer(lang, endpoint_detection=True)
+        recognizer.init()
+
+
+def _boundary_norm_char(ch: str) -> str:
+    return ch.lower() if ch.isalnum() else ""
+
+
+def remove_repeated_boundary_text(previous_text: str, new_text: str) -> str:
+    """Remove text repeated because adjacent ASR jobs overlap in audio."""
+    previous = (previous_text or "").strip()
+    new = (new_text or "").strip()
+    if not previous or not new:
+        return new
+    prev_norm = "".join(_boundary_norm_char(ch) for ch in previous)[-160:]
+    new_norm = "".join(_boundary_norm_char(ch) for ch in new)
+    if not prev_norm or not new_norm:
+        return new
+
+    overlap = 0
+    for size in range(min(80, len(prev_norm), len(new_norm)), 1, -1):
+        if prev_norm.endswith(new_norm[:size]):
+            overlap = size
+            break
+    if overlap < 2:
+        return new
+
+    matched = new_norm[:overlap]
+    chinese_count = sum(1 for ch in matched if "\u4e00" <= ch <= "\u9fff")
+    if overlap < 3 and chinese_count < 2:
+        return new
+    if chinese_count < 2 and overlap < 8:
+        return new
+
+    seen = 0
+    end_index = 0
+    for index, ch in enumerate(new):
+        if _boundary_norm_char(ch):
+            seen += 1
+        if seen >= overlap:
+            end_index = index + 1
+            break
+    if seen < overlap:
+        return new
+    result = new[end_index:].lstrip(" \t\r\n,.;:!?，。；：！？、")
+    return result.strip()
+
+
+def _english_known_ratio(text: str) -> float:
+    global _EN_WORD_SET
+    words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text or "")
+    if not words:
+        return 0.0
+    if _EN_WORD_SET is None:
+        with _EN_WORD_LOCK:
+            if _EN_WORD_SET is None:
+                try:
+                    import cmudict
+
+                    _EN_WORD_SET = set(cmudict.dict().keys())
+                except Exception:
+                    _EN_WORD_SET = {
+                        "the", "and", "is", "are", "we", "will", "review",
+                        "budget", "plan", "translation", "system", "meeting",
+                        "speech", "recognition", "result", "accurate", "speaker",
+                    }
+    known = sum(1 for word in words if word.lower() in _EN_WORD_SET)
+    return known / max(1, len(words))
+
+
+def choose_live_language(
+    zh_text: str,
+    en_text: str,
+    elapsed_sec: float,
+    preferred_lang: str = "",
+) -> str:
+    """Choose the live boundary lane with conservative Chinese preference."""
+    if elapsed_sec < 1.2:
+        return ""
+
+    zh_text = (zh_text or "").strip()
+    en_text = (en_text or "").strip()
+    compact = re.sub(r"\s+", "", zh_text)
+    cjk = sum(1 for ch in compact if "\u4e00" <= ch <= "\u9fff")
+    latin = sum(1 for ch in compact if ch.isascii() and ch.isalpha())
+    zh_ratio = cjk / max(1, cjk + latin)
+    en_words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", en_text)
+    en_confidence = _english_known_ratio(en_text)
+    zh_confidence = _english_known_ratio(zh_text)
+
+    candidate = ""
+    if elapsed_sec >= 1.5 and cjk >= 8 and zh_ratio >= 0.70:
+        candidate = "zh"
+    elif elapsed_sec >= 1.8 and cjk >= 6 and zh_ratio >= 0.70:
+        candidate = "zh"
+    elif cjk >= 3 and zh_confidence >= 0.50 and en_confidence >= 0.50:
+        candidate = "zh"
+    elif (
+        len(en_words) >= 4
+        and en_confidence >= 0.80
+        and zh_confidence < 0.50
+    ):
+        candidate = "en"
+    elif (
+        elapsed_sec >= 1.8
+        and len(en_words) >= 3
+        and en_confidence >= 0.60
+        and (zh_confidence + 0.15 < en_confidence or zh_ratio < 0.55)
+    ):
+        candidate = "en"
+    elif cjk >= 4 and zh_ratio >= 0.45 and elapsed_sec >= 2.0:
+        candidate = "zh"
+    elif elapsed_sec >= 2.0 and len(en_words) >= 3 and en_confidence >= 0.50:
+        candidate = "en"
+    elif elapsed_sec >= 1.8:
+        if cjk:
+            candidate = "zh"
+        elif en_words:
+            candidate = "en"
+
+    if (
+        candidate
+        and preferred_lang
+        and candidate != preferred_lang
+        and elapsed_sec < 2.2
+    ):
+        return ""
+    return candidate
 
 
 class StreamingBoundaryRecognizer:
@@ -53,43 +195,52 @@ class StreamingBoundaryRecognizer:
     def init(self) -> None:
         if self.recognizer is not None:
             return
-        import sherpa_onnx
+        cache_key = (self.lang, bool(self.endpoint_detection), str(self.model_dir))
+        with _STREAMING_RECOGNIZER_LOCK:
+            cached = _STREAMING_RECOGNIZER_CACHE.get(cache_key)
+            if cached is not None:
+                self.recognizer = cached
+                return
 
-        if self.lang == "en":
-            rule1_silence = 1.6
-            rule2_silence = 0.52
-            rule3_length = 10.0
-        else:
-            rule1_silence = 1.2
-            rule2_silence = 0.38
-            rule3_length = 8.0
+            import sherpa_onnx
 
-        common = {
-            "tokens": str(self.model_dir / "tokens.txt"),
-            "num_threads": self.threads,
-            "sample_rate": 16000,
-            "feature_dim": 80,
-            "enable_endpoint_detection": self.endpoint_detection,
-            "rule1_min_trailing_silence": rule1_silence,
-            "rule2_min_trailing_silence": rule2_silence,
-            "rule3_min_utterance_length": rule3_length,
-            "decoding_method": "greedy_search",
-            "provider": "cpu",
-        }
-        if self.lang == "en":
-            self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-                encoder=str(self.model_dir / "encoder-epoch-99-avg-1.int8.onnx"),
-                decoder=str(self.model_dir / "decoder-epoch-99-avg-1.onnx"),
-                joiner=str(self.model_dir / "joiner-epoch-99-avg-1.int8.onnx"),
-                **common,
-            )
-        else:
-            self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-                encoder=str(self.model_dir / "encoder.int8.onnx"),
-                decoder=str(self.model_dir / "decoder.onnx"),
-                joiner=str(self.model_dir / "joiner.int8.onnx"),
-                **common,
-            )
+            adaptive = adaptive_segmentation_enabled()
+            if self.lang == "en":
+                rule1_silence = 1.6
+                rule2_silence = 0.52
+                rule3_length = 7.0 if adaptive else 10.0
+            else:
+                rule1_silence = 1.2
+                rule2_silence = 0.38
+                rule3_length = 7.0 if adaptive else 8.0
+
+            common = {
+                "tokens": str(self.model_dir / "tokens.txt"),
+                "num_threads": self.threads,
+                "sample_rate": 16000,
+                "feature_dim": 80,
+                "enable_endpoint_detection": self.endpoint_detection,
+                "rule1_min_trailing_silence": rule1_silence,
+                "rule2_min_trailing_silence": rule2_silence,
+                "rule3_min_utterance_length": rule3_length,
+                "decoding_method": "greedy_search",
+                "provider": "cpu",
+            }
+            if self.lang == "en":
+                self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+                    encoder=str(self.model_dir / "encoder-epoch-99-avg-1.int8.onnx"),
+                    decoder=str(self.model_dir / "decoder-epoch-99-avg-1.onnx"),
+                    joiner=str(self.model_dir / "joiner-epoch-99-avg-1.int8.onnx"),
+                    **common,
+                )
+            else:
+                self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+                    encoder=str(self.model_dir / "encoder.int8.onnx"),
+                    decoder=str(self.model_dir / "decoder.onnx"),
+                    joiner=str(self.model_dir / "joiner.int8.onnx"),
+                    **common,
+                )
+            _STREAMING_RECOGNIZER_CACHE[cache_key] = self.recognizer
 
     def run(self, audio_np: np.ndarray, sample_rate: int = 16000, chunk_ms: int = 100) -> dict:
         if self.recognizer is None:
@@ -289,6 +440,131 @@ class LiveStreamingEndpointSession:
             self.last_text = ""
             return {"text": final_text, "endpoint": True}
         return {"text": text, "endpoint": False}
+
+
+class DualLanguageLiveStreamingEndpointSession:
+    """Run Chinese and English boundary lanes until one is clearly selected."""
+
+    def __init__(self, sample_rate: int = 16000):
+        self.sample_rate = int(sample_rate)
+        self.lang = ""
+        self.preferred_lang = ""
+        self.elapsed_sec = 0.0
+        self.sessions = {
+            lang: self._new_session(lang)
+            for lang in ("zh", "en")
+        }
+
+    def _new_session(self, lang: str) -> dict:
+        boundary = StreamingBoundaryRecognizer(lang, endpoint_detection=True)
+        boundary.init()
+        recognizer = boundary.recognizer
+        return {
+            "boundary": boundary,
+            "recognizer": recognizer,
+            "stream": recognizer.create_stream() if recognizer is not None else None,
+            "last_text": "",
+            "endpoint": False,
+            "candidate_text": "",
+            "stream_elapsed": 0.0,
+        }
+
+    def reset(self) -> None:
+        if self.lang:
+            self.preferred_lang = self.lang
+        self.lang = self.preferred_lang
+        self.elapsed_sec = 0.0
+        for session in self.sessions.values():
+            recognizer = session["recognizer"]
+            session["stream"] = recognizer.create_stream() if recognizer is not None else None
+            session["last_text"] = ""
+            session["endpoint"] = False
+            session["candidate_text"] = ""
+            session["stream_elapsed"] = 0.0
+
+    def _feed_session(
+        self,
+        lang: str,
+        audio: np.ndarray,
+        sample_rate: int,
+        selected: bool,
+    ) -> dict:
+        session = self.sessions[lang]
+        recognizer = session["recognizer"]
+        stream = session["stream"]
+        if recognizer is None or stream is None:
+            return {"text": "", "endpoint": False}
+        session["stream_elapsed"] += len(audio) / max(1, sample_rate)
+        stream.accept_waveform(sample_rate, audio)
+        while recognizer.is_ready(stream):
+            recognizer.decode_stream(stream)
+        tokens = list(recognizer.tokens(stream) or [])
+        timestamps = list(recognizer.timestamps(stream) or [])
+        text = session["boundary"]._token_text(tokens)
+        candidate_text = (session["candidate_text"] or "").strip()
+        combined_text = " ".join(part for part in (candidate_text, text) if part).strip()
+        last_token_end = max((float(value) for value in timestamps), default=session["stream_elapsed"])
+        trailing_pause_ms = max(
+            0,
+            int(round((float(session["stream_elapsed"]) - last_token_end) * 1000)),
+        )
+        endpoint = bool(
+            hasattr(recognizer, "is_endpoint")
+            and recognizer.is_endpoint(stream)
+        )
+        if selected:
+            session["last_text"] = combined_text
+            if endpoint:
+                session["endpoint"] = True
+        else:
+            if endpoint:
+                session["candidate_text"] = combined_text
+                recognizer.reset(stream)
+                session["stream_elapsed"] = 0.0
+                session["last_text"] = ""
+            else:
+                session["last_text"] = combined_text
+        return {
+            "text": session["last_text"],
+            "endpoint": bool(session["endpoint"]) if selected else False,
+            "trailing_pause_ms": trailing_pause_ms if selected else 0,
+        }
+
+    def accept(self, audio_block: np.ndarray, sample_rate: int = 16000) -> dict:
+        audio = np.asarray(audio_block, dtype=np.float32)
+        if sample_rate != self.sample_rate:
+            import librosa
+
+            audio = librosa.resample(audio, orig_sr=sample_rate, target_sr=self.sample_rate)
+            sample_rate = self.sample_rate
+        self.elapsed_sec += len(audio) / max(1, self.sample_rate)
+
+        if self.lang:
+            result = self._feed_session(self.lang, audio, sample_rate, selected=True)
+        else:
+            zh_result = self._feed_session("zh", audio, sample_rate, selected=False)
+            en_result = self._feed_session("en", audio, sample_rate, selected=False)
+            self.lang = choose_live_language(
+                str(zh_result.get("text") or ""),
+                str(en_result.get("text") or ""),
+                self.elapsed_sec,
+                self.preferred_lang,
+            )
+            if not self.lang and self.elapsed_sec >= 2.2:
+                self.lang = self.preferred_lang or ("zh" if str(zh_result.get("text") or "").strip() else "en")
+            if self.lang:
+                self.preferred_lang = self.lang
+                self.sessions[self.lang]["last_text"] = str(
+                    (zh_result if self.lang == "zh" else en_result).get("text") or ""
+                )
+            result = zh_result if self.lang == "zh" else en_result if self.lang == "en" else {"text": "", "endpoint": False}
+
+        return {
+            "text": str(result.get("text") or "") if self.lang else "",
+            "endpoint": bool(result.get("endpoint")) if self.lang else False,
+            "trailing_pause_ms": int(result.get("trailing_pause_ms") or 0) if self.lang else 0,
+            "lang": self.lang,
+        }
 
 
 class ASREngine:
@@ -504,6 +780,125 @@ class ASREngine:
                 boundary_rows=zh_boundary or [],
             )
         return self._restore_chinese_endpoint_sentences(base, zh_endpoint_segments or [])
+
+    def recognize_selected(self, audio_np, language: str, sample_rate: int = 16000):
+        """Run only the selected offline route for low-latency finalization."""
+        if not self.initialized:
+            raise RuntimeError("ASREngine not initialized")
+        if not self.phonetic_ime:
+            raise RuntimeError("phonetic IME not initialized")
+        audio = np.asarray(audio_np, dtype=np.float32)
+
+        if language == "en" and self.recognizer_en is not None:
+            result = self._run_recognizer_with_tokens(
+                self.recognizer_en,
+                audio,
+                sample_rate,
+            )
+            english_text = self.english_normalizer.normalize(
+                str(result.get("text") or "")
+            ).strip()
+            if not english_text:
+                return ""
+            if _english_known_ratio(english_text) >= 0.72:
+                return english_text
+            corrected = self.phonetic_ime.correct_text(
+                english_text,
+                audio,
+                sample_rate,
+                mode="en",
+                boundary_rows=[],
+            )
+            return (corrected or english_text).strip()
+
+        if language == "zh" and self.recognizer is not None:
+            result = self._run_recognizer_with_tokens(
+                self.recognizer,
+                audio,
+                sample_rate,
+            )
+            text = str(result.get("text") or "").strip()
+            if not text:
+                return ""
+            return self._restore_pause_spaces(
+                text,
+                result.get("tokens") or [],
+            )
+
+        return self.recognize(audio, sample_rate)
+
+    def recognize_fast_auto(self, audio_np, sample_rate: int = 16000):
+        """Fast dual-route pass that returns a trusted text/language pair."""
+        if not self.initialized:
+            raise RuntimeError("ASREngine not initialized")
+        audio = np.asarray(audio_np, dtype=np.float32)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            zh_future = (
+                pool.submit(self._run_recognizer_with_tokens, self.recognizer, audio, sample_rate)
+                if self.recognizer else None
+            )
+            en_future = (
+                pool.submit(self._run_recognizer_with_tokens, self.recognizer_en, audio, sample_rate)
+                if self.recognizer_en else None
+            )
+            zh_result = zh_future.result() if zh_future else {"text": "", "tokens": []}
+            en_result = en_future.result() if en_future else {"text": "", "tokens": []}
+
+        zh_text = str(zh_result.get("text") or "").strip()
+        en_text = self.english_normalizer.normalize(
+            str(en_result.get("text") or "")
+        ).strip()
+        zh_compact = re.sub(r"\s+", "", zh_text)
+        cjk = sum(1 for ch in zh_compact if "\u4e00" <= ch <= "\u9fff")
+        en_words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", en_text)
+        en_known = _english_known_ratio(en_text)
+
+        if zh_text and (cjk >= 2 or (not en_words and cjk > 0)):
+            return (
+                self._restore_pause_spaces(
+                    zh_text,
+                    zh_result.get("tokens") or [],
+                ),
+                "zh",
+            )
+        if en_text and en_words and (en_known >= 0.45 or cjk < 2):
+            return en_text, "en"
+        if zh_text:
+            return (
+                self._restore_pause_spaces(
+                    zh_text,
+                    zh_result.get("tokens") or [],
+                ),
+                "zh",
+            )
+        return en_text, "en" if en_text else ""
+
+    def recognize_fast(self, audio_np, language: str, sample_rate: int = 16000):
+        """Selected-language route without expensive phonetic correction."""
+        if not self.initialized:
+            raise RuntimeError("ASREngine not initialized")
+        audio = np.asarray(audio_np, dtype=np.float32)
+        if language == "en" and self.recognizer_en is not None:
+            result = self._run_recognizer_with_tokens(
+                self.recognizer_en,
+                audio,
+                sample_rate,
+            )
+            return self.english_normalizer.normalize(
+                str(result.get("text") or "")
+            ).strip()
+        if language == "zh" and self.recognizer is not None:
+            result = self._run_recognizer_with_tokens(
+                self.recognizer,
+                audio,
+                sample_rate,
+            )
+            text = str(result.get("text") or "").strip()
+            return self._restore_pause_spaces(
+                text,
+                result.get("tokens") or [],
+            ) if text else ""
+        return self.recognize(audio, sample_rate)
 
     @staticmethod
     def _dynamic_pause_threshold(chars_since_break: int, high_ms: int, small_ms: int, start_chars: int = 12, full_chars: int = 30) -> int | None:
@@ -1227,6 +1622,87 @@ class ASRFallbackEngine:
                 self._mark_failure(idx, exc)
         raise RuntimeError(str(last_exc) if last_exc else "ASR failed")
 
+    def recognize_selected(self, audio_np, language: str, sample_rate=16000):
+        primary = self._select_primary()
+        attempts = [primary] + [idx for idx in self._healthy_indices() if idx != primary]
+        if not attempts:
+            raise RuntimeError("ASR fallback engines not initialized")
+        last_exc = None
+        for idx in attempts:
+            try:
+                text = self.engines[idx].recognize_selected(
+                    audio_np,
+                    language,
+                    sample_rate=sample_rate,
+                )
+                self._mark_success(idx)
+                return text
+            except Exception as exc:
+                last_exc = exc
+                self._mark_failure(idx, exc)
+        raise RuntimeError(str(last_exc) if last_exc else "ASR failed")
+
+    def _role_order(self, role_index: int) -> list[int]:
+        healthy = self._healthy_indices()
+        if role_index not in healthy:
+            return healthy
+        return [role_index] + [idx for idx in healthy if idx != role_index]
+
+    def recognize_fast(self, audio_np, language: str, sample_rate=16000):
+        attempts = self._role_order(0)
+        if not attempts:
+            raise RuntimeError("ASR fallback engines not initialized")
+        last_exc = None
+        for idx in attempts:
+            try:
+                method = getattr(self.engines[idx], "recognize_fast", None)
+                if not callable(method):
+                    method = self.engines[idx].recognize_selected
+                text = method(audio_np, language, sample_rate=sample_rate)
+                self._mark_success(idx)
+                return text
+            except Exception as exc:
+                last_exc = exc
+                self._mark_failure(idx, exc)
+        raise RuntimeError(str(last_exc) if last_exc else "ASR failed")
+
+    def recognize_fast_auto(self, audio_np, sample_rate=16000):
+        attempts = self._role_order(0)
+        if not attempts:
+            raise RuntimeError("ASR fallback engines not initialized")
+        last_exc = None
+        for idx in attempts:
+            try:
+                text, language = self.engines[idx].recognize_fast_auto(
+                    audio_np,
+                    sample_rate=sample_rate,
+                )
+                self._mark_success(idx)
+                return text, language
+            except Exception as exc:
+                last_exc = exc
+                self._mark_failure(idx, exc)
+        raise RuntimeError(str(last_exc) if last_exc else "ASR failed")
+
+    def recognize_detailed(self, audio_np, language: str, sample_rate=16000):
+        attempts = self._role_order(1)
+        if not attempts:
+            raise RuntimeError("ASR fallback engines not initialized")
+        last_exc = None
+        for idx in attempts:
+            try:
+                text = self.engines[idx].recognize_selected(
+                    audio_np,
+                    language,
+                    sample_rate=sample_rate,
+                )
+                self._mark_success(idx)
+                return text
+            except Exception as exc:
+                last_exc = exc
+                self._mark_failure(idx, exc)
+        raise RuntimeError(str(last_exc) if last_exc else "ASR failed")
+
     def correct(self, *args, **kwargs):
         return self.engines[self._select_primary()].correct(*args, **kwargs)
 
@@ -1253,14 +1729,18 @@ class VoiceRecorder:
     def __init__(self, device_index, sample_rate=16000, asr_engine=None,
                  scd_detector=None, noise_reducer=None,
                  on_sentence_callback=None, on_context_reset=None,
+                 on_asr_event_callback=None,
                  on_activity_callback=None, noise_level=5.0, mic_gain=1.6,
-                 auto_audio_tune=False, suppress_until=0.0):
+                 auto_audio_tune=False, suppress_until=0.0,
+                 neural_denoise_enabled=False):
         self.device_index = device_index
         self.sample_rate = sample_rate
         self.asr_engine = asr_engine
         self.scd_detector = scd_detector
         self.noise_reducer = noise_reducer
+        self.neural_denoise_enabled = bool(neural_denoise_enabled)
         self.on_sentence_callback = on_sentence_callback
+        self.on_asr_event_callback = on_asr_event_callback
         self.on_context_reset = on_context_reset
         self.on_activity_callback = on_activity_callback
 
@@ -1291,6 +1771,8 @@ class VoiceRecorder:
         self.short_pause_ms = 120
         self.pre_roll_ms = 300
         self.pre_roll_frames = max(1, int(self.pre_roll_ms / self.frame_ms))
+        self.boundary_overlap_ms = 900
+        self.offline_correction_delay_sec = 0.9
 
         self.audio_buf = []
         self.pre_roll_buf = []
@@ -1310,6 +1792,8 @@ class VoiceRecorder:
         self.last_scd_time = 0.0
         self.scd_interval = 2.0
         self._last_auto_tune = 0.0
+        self._last_level_emit = 0.0
+        self._audio_callback_count = 0
         self._auto_noise_samples = []
         self._auto_speech_samples = []
         self.asr_queue = queue.Queue()
@@ -1318,6 +1802,9 @@ class VoiceRecorder:
         self.live_stream_last_emit = 0.0
         self.live_stream_preview = ""
         self.live_stream_text_updated_at = 0.0
+        self.endpoint_hold_ms = 200
+        self._pending_live_endpoint_at = 0.0
+        self._last_emitted_asr_text = ""
         print(
             f"[VoiceRecorder] VAD frame={self.frame_ms}ms, pre_roll={self.pre_roll_ms}ms, "
             f"confirm={self.min_voice_confirm_ms}ms, gain={self.mic_gain:.1f}x"
@@ -1349,10 +1836,18 @@ class VoiceRecorder:
 
     def _init_live_stream(self) -> None:
         try:
-            self.live_stream = LiveStreamingEndpointSession("zh", sample_rate=self.sample_rate)
+            if adaptive_segmentation_enabled():
+                self.live_stream = DualLanguageLiveStreamingEndpointSession(
+                    sample_rate=self.sample_rate
+                )
+            else:
+                self.live_stream = LiveStreamingEndpointSession(
+                    "zh", sample_rate=self.sample_rate
+                )
             self.live_stream_last_emit = 0.0
             self.live_stream_preview = ""
             self.live_stream_text_updated_at = 0.0
+            self._pending_live_endpoint_at = 0.0
             print("[VoiceRecorder] live streaming endpoint ready")
         except Exception as exc:
             self.live_stream = None
@@ -1375,6 +1870,10 @@ class VoiceRecorder:
                 callback=self._audio_callback,
             ) as stream:
                 self.stream = stream
+                print(
+                    f"[Audio] stream opened: device={self.device_index}, "
+                    f"rate={self.sample_rate}, channels={self.input_channels}"
+                )
                 while self.running:
                     sd.sleep(int(self.frame_ms))
         except Exception as exc:
@@ -1384,14 +1883,37 @@ class VoiceRecorder:
     def _audio_callback(self, indata, frames, time_info, status):
         if not self.running:
             return
+        self._audio_callback_count += 1
         audio = indata.mean(axis=1).copy() if indata.ndim > 1 and indata.shape[1] >= 2 else indata[:, 0].copy()
         audio = self._apply_input_gain(audio)
+        if self._audio_callback_count == 1:
+            print(
+                f"[Audio] first input block: frames={frames}, "
+                f"peak={float(np.max(np.abs(audio))):.6f}"
+            )
+        self._emit_input_level(audio)
         if self.noise_reducer:
-            try:
-                audio = self.noise_reducer.process(audio)
-            except Exception:
-                pass
+            stream_process = getattr(self.noise_reducer, "process", None)
+            if callable(stream_process):
+                try:
+                    audio = stream_process(audio)
+                except Exception:
+                    pass
         self._handle_audio_block(audio, time.time())
+
+    def _emit_input_level(self, audio) -> None:
+        if not self.on_activity_callback:
+            return
+        now = time.monotonic()
+        if now - self._last_level_emit < 0.08:
+            return
+        self._last_level_emit = now
+        values = np.asarray(audio, dtype=np.float32)
+        peak = float(np.max(np.abs(values))) if values.size else 0.0
+        rms = float(np.sqrt(np.mean(values ** 2) + 1e-12)) if values.size else 0.0
+        self.on_activity_callback(
+            {"state": "level", "peak": peak, "rms": rms}
+        )
 
     def _apply_input_gain(self, audio):
         gain = max(0.5, min(4.0, float(getattr(self, "mic_gain", 1.0))))
@@ -1402,6 +1924,9 @@ class VoiceRecorder:
 
     def _get_vad_threshold(self):
         return max(self.vad_threshold_fixed, self.noise_floor * self.noise_floor_scale)
+
+    def _boundary_overlap_frames(self) -> int:
+        return max(1, int(self.boundary_overlap_ms / self.frame_ms))
 
     def _speechiness_score(self, audio_block: np.ndarray) -> float:
         audio = np.asarray(audio_block, dtype=np.float32)
@@ -1529,9 +2054,28 @@ class VoiceRecorder:
         text = str(result.get("text") or "").strip()
         if text:
             self._emit_partial_text(text)
+        if self._pending_live_endpoint_at:
+            if time.time() >= self._pending_live_endpoint_at:
+                self._pending_live_endpoint_at = 0.0
+                self._on_sentence_end(time.time())
+                return True
+            return False
         if result.get("endpoint"):
             sentence_duration = len(self.audio_buf) * self.chunk_size / self.sample_rate
-            if sentence_duration >= self.min_stream_audio_sec and self._endpoint_text_is_usable(text):
+            trailing_pause_ms = int(result.get("trailing_pause_ms") or 0)
+            if (
+                sentence_duration >= self.min_stream_audio_sec
+                and self._endpoint_text_is_usable(
+                    text,
+                    sentence_duration,
+                    trailing_pause_ms,
+                )
+            ):
+                if self.endpoint_hold_ms > 0:
+                    self._pending_live_endpoint_at = (
+                        time.time() + self.endpoint_hold_ms / 1000.0
+                    )
+                    return False
                 self._on_sentence_end(time.time())
                 return True
         if self._should_submit_stable_partial():
@@ -1539,16 +2083,47 @@ class VoiceRecorder:
             return True
         return False
 
-    def _endpoint_text_is_usable(self, text: str) -> bool:
+    def _endpoint_text_is_usable(
+        self,
+        text: str,
+        sentence_duration: float = 0.0,
+        trailing_pause_ms: int = 0,
+    ) -> bool:
         text = (text or "").strip()
         if not text:
             return False
         if self._live_stream_is_english():
             words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text)
-            return len(words) >= 8 and self._stable_english_partial_is_complete(text)
+            if len(words) < 5:
+                return False
+            if trailing_pause_ms >= 500:
+                return True
+            if sentence_duration >= 4.2 and trailing_pause_ms >= 400:
+                return self._stable_english_partial_is_complete(text)
+            if sentence_duration >= 6.0:
+                return self._stable_english_partial_is_complete(text)
+            return False
         zh = [ch for ch in text if "\u4e00" <= ch <= "\u9fff"]
         en = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text)
-        return len(zh) >= 4 or len(en) >= 4
+        if len(zh) < 4 and len(en) < 4:
+            return False
+        if sentence_duration < 3.2:
+            return False
+        compact = re.sub(r"\s+", "", text)
+        incomplete_tails = (
+            "会", "能", "要", "将", "长", "短", "翻", "和", "与", "或", "的", "地", "得",
+            "因为", "如果", "但是", "然后", "在", "对", "给", "从", "向",
+            "把", "被", "进行", "通过", "需要", "可以", "应该", "不是", "就是",
+        )
+        if trailing_pause_ms >= 650 and not any(
+            compact.endswith(item) for item in incomplete_tails
+        ):
+            return True
+        if sentence_duration >= 4.2 and trailing_pause_ms >= 300:
+            return self._stable_chinese_partial_is_complete(text)
+        if sentence_duration >= 6.0:
+            return self._stable_chinese_partial_is_complete(text)
+        return False
 
     def _should_submit_stable_partial(self) -> bool:
         text = (self.live_stream_preview or "").strip()
@@ -1595,14 +2170,14 @@ class VoiceRecorder:
             "的", "地", "得", "和", "与", "或", "以及", "还有", "但是", "因为",
             "所以", "如果", "那么", "然后", "在", "对", "给", "从", "向", "把",
             "被", "关于", "对于", "一个", "这个", "那个", "进行", "通过", "需要",
-            "可以", "应该", "不是", "就是",
+            "可以", "应该", "不是", "就是", "会", "能", "要", "将", "长", "短", "翻",
         )
         if any(compact.endswith(item) for item in blocked):
             return False
         predicates = (
             "是", "有", "在", "做", "说", "讲", "看", "听", "用", "需要", "可以",
             "应该", "喜欢", "觉得", "认为", "变成", "进行", "完成", "开始", "结束",
-            "学习", "工作", "翻译", "识别",
+            "学习", "工作", "翻译", "识别", "检查", "判断", "处理",
         )
         return any(word in compact for word in predicates)
 
@@ -1701,9 +2276,17 @@ class VoiceRecorder:
             )
             self._reset_sentence()
             return
-        self._enqueue_asr_job(audio_np, duration, self.pending_scd)
+        streaming_text = (self.live_stream_preview or "").strip()
+        language = str(getattr(self.live_stream, "lang", "") or "")
+        self._enqueue_asr_job(
+            audio_np,
+            duration,
+            self.pending_scd,
+            streaming_text=streaming_text,
+            language=language,
+        )
         self.pending_scd = False
-        self.pre_roll_buf = list(self.audio_buf[-max(1, int(self.short_pause_ms / self.frame_ms)):])
+        self.pre_roll_buf = list(self.audio_buf[-self._boundary_overlap_frames():])
         if self.live_stream is not None:
             self.live_stream.reset()
             self.live_stream_preview = ""
@@ -1726,14 +2309,26 @@ class VoiceRecorder:
             return False
         return True
 
-    def _enqueue_asr_job(self, audio_np: np.ndarray, duration: float, is_new_speaker: bool) -> None:
+    def _enqueue_asr_job(
+        self,
+        audio_np: np.ndarray,
+        duration: float,
+        is_new_speaker: bool,
+        streaming_text: str = "",
+        language: str = "",
+    ) -> None:
         self.asr_sequence += 1
+        suppress_display = time.time() < float(getattr(self, "suppress_until", 0.0))
         job = {
             "seq": self.asr_sequence,
             "audio": audio_np,
             "duration": duration,
             "is_new_speaker": is_new_speaker,
-            "suppress_display": time.time() < float(getattr(self, "suppress_until", 0.0)),
+            "apply_neural_denoise": bool(self.neural_denoise_enabled and self.noise_reducer is not None),
+            "boundary_overlap": bool(self._last_emitted_asr_text),
+            "suppress_display": suppress_display,
+            "streaming_text": str(streaming_text or "").strip(),
+            "language": str(language or ""),
         }
         try:
             self.asr_queue.put_nowait(job)
@@ -1760,19 +2355,98 @@ class VoiceRecorder:
             duration = float(job.get("duration") or 0.0)
             is_new_speaker = bool(job.get("is_new_speaker"))
             suppress_display = bool(job.get("suppress_display"))
+            language = str(job.get("language") or "")
             try:
-                if self.asr_engine:
-                    original_text = self.asr_engine.recognize(audio_np, self.sample_rate)
-                else:
-                    original_text = ""
                 if suppress_display:
                     print(f"[VoiceRecorder] ASR segment #{seq} suppressed during warmup")
+                    continue
+                if job.get("apply_neural_denoise") and self.noise_reducer:
+                    process_segment = getattr(self.noise_reducer, "process_segment", None)
+                    if callable(process_segment):
+                        try:
+                            audio_np = process_segment(audio_np, self.sample_rate)
+                        except Exception as exc:
+                            print(f"[VoiceRecorder] neural denoise failed for segment #{seq}: {exc}")
+                if self.asr_engine:
+                    recognize_fast_auto = getattr(
+                        self.asr_engine,
+                        "recognize_fast_auto",
+                        None,
+                    )
+                    if callable(recognize_fast_auto):
+                        try:
+                            fast_text, fast_language = recognize_fast_auto(
+                                audio_np,
+                                self.sample_rate,
+                            )
+                        except Exception as exc:
+                            print(
+                                f"[VoiceRecorder] fast ASR failed for segment #{seq}: {exc}"
+                            )
+                            fast_text, fast_language = "", ""
+                        if job.get("boundary_overlap"):
+                            fast_text = remove_repeated_boundary_text(
+                                self._last_emitted_asr_text,
+                                fast_text,
+                            )
+                        fast_text = str(fast_text or "").strip()
+                        if fast_text:
+                            language = str(fast_language or language)
+                            if self.on_asr_event_callback:
+                                self.on_asr_event_callback({
+                                    "kind": "provisional",
+                                    "utterance_id": seq,
+                                    "text": fast_text,
+                                    "duration": duration,
+                                    "language": language,
+                                    "is_new_speaker": is_new_speaker,
+                                })
+                            time.sleep(
+                                max(0.0, float(self.offline_correction_delay_sec))
+                            )
+                    recognize_selected = getattr(
+                        self.asr_engine,
+                        "recognize_selected",
+                        None,
+                    )
+                    if language and callable(recognize_selected):
+                        original_text = recognize_selected(
+                            audio_np,
+                            language,
+                            self.sample_rate,
+                        )
+                    else:
+                        original_text = self.asr_engine.recognize(
+                            audio_np,
+                            self.sample_rate,
+                        )
+                else:
+                    original_text = ""
+                if job.get("boundary_overlap"):
+                    original_text = remove_repeated_boundary_text(
+                        self._last_emitted_asr_text,
+                        original_text,
+                    )
+                if self.on_asr_event_callback:
+                    if original_text.strip():
+                        self.on_asr_event_callback({
+                            "kind": "final",
+                            "utterance_id": seq,
+                            "text": original_text,
+                            "duration": duration,
+                            "language": language,
+                            "is_new_speaker": is_new_speaker,
+                        })
+                        self._last_emitted_asr_text = original_text
+                    else:
+                        print(f"[VoiceRecorder] ASR segment #{seq} empty, skipped")
                     continue
                 parts = self._split_asr_callback_text(original_text)
                 if parts and self.on_sentence_callback:
                     for index, part in enumerate(parts):
                         if len(part.strip()) >= self.min_text_len:
                             self.on_sentence_callback(part, part, audio_np, duration, is_new_speaker and index == 0)
+                    self._last_emitted_asr_text = " ".join(parts)
                 else:
                     print(f"[VoiceRecorder] ASR segment #{seq} empty, skipped")
             except Exception as exc:
@@ -1792,6 +2466,7 @@ class VoiceRecorder:
         self.voice_confirm_frames = 0
         self.effective_voice_frames = 0
         self.is_speaking = False
+        self._pending_live_endpoint_at = 0.0
 
 
 if __name__ == "__main__":

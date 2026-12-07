@@ -46,7 +46,7 @@ py -3.12 launch_wangcai.py
 - 不依赖 GPU/CUDA。
 - 不让中文经过控制台管道。
 - 请求体使用 ASCII-safe JSON，响应强制 UTF-8。
-- Hy-MT2 使用官方简洁模板，不加长 system prompt。
+- Hy-MT3 使用官方简洁模板，不加长 system prompt。
 
 ## UI 原则
 

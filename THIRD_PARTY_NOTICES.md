@@ -8,7 +8,8 @@ third-party component remains under its own license and terms.
 
 | Component | Purpose | Upstream / Source | License / Terms |
 | --- | --- | --- | --- |
-| Tencent Hy-MT2-1.8B / GGUF quantization | Local Chinese-English / English-Chinese translation | https://huggingface.co/tencent/Hy-MT2-1.8B | Apache-2.0 on the official Hugging Face model card. |
+| Tencent Hy-MT3-1.8B / GGUF quantization | Local Chinese-English / English-Chinese translation | https://huggingface.co/tencent/Hy-MT3-1.8B | Apache-2.0 on the official Hugging Face model card. |
+| Ceva-IP DPDFNet ONNX model | Neural speech enhancement before ASR | https://huggingface.co/Ceva-IP/DPDFNet | Apache-2.0. |
 | Qwen3.5-2B GGUF | Background bilingual summary and optional light post-editing | User-provided GGUF under `models/qwen3.5-2b-q4km` | Follow the exact Hugging Face/GGUF repository license and model card bundled or referenced by the downloaded file. |
 | sherpa-onnx | Offline ASR runtime | https://github.com/k2-fsa/sherpa-onnx | Apache-2.0. |
 | sherpa-onnx Paraformer Chinese model | Offline Chinese ASR | k2-fsa / sherpa-onnx model release | Follow the model release license; sherpa-onnx project is Apache-2.0. |
@@ -30,7 +31,8 @@ third-party component remains under its own license and terms.
 
 ## Sources Checked
 
-- Tencent Hy-MT2-1.8B Hugging Face model card lists `License: apache-2.0`.
+- Tencent Hy-MT3-1.8B Hugging Face model card lists `License: apache-2.0`.
+- Ceva-IP DPDFNet Hugging Face model card lists `License: apache-2.0`.
 - The sherpa-onnx GitHub repository lists Apache-2.0.
 - The librime GitHub repository lists BSD-3-Clause.
 - Qwen GGUF licenses vary by exact repository; keep the downloaded model's
