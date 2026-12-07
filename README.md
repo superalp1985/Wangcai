@@ -170,6 +170,8 @@ Lite 版同样使用启动预加载、快速 ASR 加后台细听校正、900ms �
 
 无需另外安装 Python、CUDA、Visual C++ 运行库或其他依赖。
 
+默认安装目录为 `C:\Users\Public\WangcaiTranslator`，使用 ASCII 路径以兼容本地 llama-server。安装不需要管理员权限。
+
 ## 适合谁
 
 旺财翻译比较适合：

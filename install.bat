@@ -4,7 +4,9 @@ chcp 65001 >nul
 
 set "APP_ID=WangcaiTranslator"
 set "SOURCE=%~dp0"
-set "TARGET=%LOCALAPPDATA%\Programs\%APP_ID%"
+if "%SOURCE:~-1%"=="\" set "SOURCE=%SOURCE:~0,-1%"
+if not defined PUBLIC set "PUBLIC=C:\Users\Public"
+set "TARGET=%PUBLIC%\%APP_ID%"
 
 echo Installing Wangcai Translator...
 if not exist "%TARGET%" mkdir "%TARGET%"

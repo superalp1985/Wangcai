@@ -44,6 +44,8 @@ runtime/phonetic_ime/runtime/rime_user/build*/
 
 # Local installer packages
 WangcaiTranslator_Install/
+release/
+release_build/
 *.zip
 *.7z
 *.rar

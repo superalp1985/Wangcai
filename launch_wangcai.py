@@ -194,9 +194,11 @@ def main() -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     log("launcher start (llama backend)")
     if is_wangcai_running():
-        bring_existing_window_to_front()
-        log("launcher exit: Wangcai already running")
-        return 0
+        if bring_existing_window_to_front():
+            log("launcher exit: Wangcai already running")
+            return 0
+        PID_PATH.unlink(missing_ok=True)
+        log("stale Wangcai PID removed; no visible window found")
     try:
         verify_dependencies()
         verify_runtime_files(None)

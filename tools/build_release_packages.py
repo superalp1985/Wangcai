@@ -91,7 +91,7 @@ def write_wrappers(stage: Path, title: str) -> None:
 1. 请先把整个压缩包解压到硬盘目录，不要直接在压缩包内运行。
 2. 双击“一键安装{title}.bat”。
 3. 安装脚本会把程序复制到：
-   %LOCALAPPDATA%\\Programs\\{title}
+   %PUBLIC%\\{title}
 4. 安装完成后会创建桌面快捷方式和开始菜单快捷方式，并自动启动。
 
 本安装包已内置：

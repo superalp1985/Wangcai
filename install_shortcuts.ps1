@@ -5,12 +5,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 $resolvedTarget = [System.IO.Path]::GetFullPath($TargetDir)
-$allowedRoot = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs"))
+$allowedRoot = [System.IO.Path]::GetFullPath($env:PUBLIC)
 if (-not $resolvedTarget.StartsWith($allowedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Install target is outside the per-user Programs directory."
 }
 
-$title = if ($Variant -eq "lite") { "旺财翻译 Lite" } else { "旺财翻译" }
+$baseTitle = -join ([char[]](0x65FA, 0x8D22, 0x7FFB, 0x8BD1))
+$title = if ($Variant -eq "lite") { "$baseTitle Lite" } else { $baseTitle }
 $appId = if ($Variant -eq "lite") { "WangcaiTranslatorLite" } else { "WangcaiTranslator" }
 $launcher = Join-Path $resolvedTarget "start_wangcai.vbs"
 $uninstaller = Join-Path $resolvedTarget "uninstall.bat"

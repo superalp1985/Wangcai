@@ -3,9 +3,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$title = if ($Variant -eq "lite") { "旺财翻译 Lite" } else { "旺财翻译" }
+$baseTitle = -join ([char[]](0x65FA, 0x8D22, 0x7FFB, 0x8BD1))
+$title = if ($Variant -eq "lite") { "$baseTitle Lite" } else { $baseTitle }
 $appId = if ($Variant -eq "lite") { "WangcaiTranslatorLite" } else { "WangcaiTranslator" }
-$target = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs\$appId"))
+$target = [System.IO.Path]::GetFullPath((Join-Path $env:PUBLIC $appId))
 $scriptRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 if ($scriptRoot -ne $target) {
     throw "Uninstall must run from the installed application directory."
@@ -19,4 +20,4 @@ Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ap
 
 $escapedTarget = $target.Replace("'", "''")
 $cleanup = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$escapedTarget' -Recurse -Force -ErrorAction SilentlyContinue"
-Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $cleanup
+Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -WorkingDirectory $env:TEMP -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $cleanup
