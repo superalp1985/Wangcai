@@ -57,9 +57,9 @@ GitHub: https://github.com/superalp1985/
 - 正式版
 - Lite 版
 
-V5 两个安装包正在上传，上传完成后可从以下网盘地址下载。
+V5 两个安装包可从在以下网盘地址下载。
 
-通过网盘分享的文件：Wangcai
+通过网盘分享的文件可选择：Wangcai V5或V5 Lite版 
 
 百度网盘链接：
 
