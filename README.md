@@ -57,22 +57,18 @@ GitHub: https://github.com/superalp1985/
 - 正式版
 - Lite 版
 
+V5 两个安装包正在上传，上传完成后可从以下网盘地址下载。
+
 通过网盘分享的文件：Wangcai
 
 百度网盘链接：
 
-https://pan.baidu.com/s/1zN0DbLM8gInK1pwFdcC5eg?pwd=2gw6
+https://pan.baidu.com/s/1iwKQHAe5wu6mUXHLSBqbNw?pwd=b73j
 
 提取码：
 
 ```text
-2gw6
-```
-
-压缩包密码：
-
-```text
-123
+b73j
 ```
 
 ## 版本说明
